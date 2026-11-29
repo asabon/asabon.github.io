@@ -305,6 +305,8 @@ function searchTargetPrs(owner) {
         owner,
         '--state',
         'open',
+        '--visibility',
+        'public',
         '--label',
         label,
         '--json',
