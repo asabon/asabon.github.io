@@ -253,6 +253,52 @@ test('skips ai: not-reviewed if CodeRabbit review already exists after latest co
   assert.match(result.reason, /CodeRabbit review already exists/);
 });
 
+test('failsafe skips when CodeRabbit skipped due to bot without an assigned review seat', () => {
+  const result = evaluatePrRetry({
+    labels: ['ai: not-reviewed'],
+    latestCommitDate: isoAt(-180),
+    comments: [
+      {
+        user: { login: 'coderabbitai[bot]' },
+        body: 'This PR was authored by a bot without an assigned CodeRabbit review seat.',
+        created_at: isoAt(-175),
+      },
+      {
+        user: { login: 'asabon' },
+        body: '@coderabbitai review',
+        created_at: isoAt(-120),
+      },
+      {
+        user: { login: 'coderabbitai[bot]' },
+        body: 'Review skipped.\n\n> Note: CodeRabbit is an incremental review system and does not re-review already reviewed commits.',
+        created_at: isoAt(-119),
+      },
+    ],
+    reviews: [],
+    nowMs: BASE_TIME,
+  });
+  assert.equal(result.shouldTrigger, false);
+  assert.match(result.reason, /without an assigned CodeRabbit review seat/i);
+});
+
+test('failsafe skips when CodeRabbit replies "does not re-review already reviewed commits"', () => {
+  const result = evaluatePrRetry({
+    labels: ['ai: not-reviewed'],
+    latestCommitDate: isoAt(-120),
+    comments: [
+      {
+        user: { login: 'coderabbitai[bot]' },
+        body: 'Review skipped.\n\n> Note: CodeRabbit is an incremental review system and does not re-review already reviewed commits. This command is applicable only when automatic reviews are paused.',
+        created_at: isoAt(-60),
+      },
+    ],
+    reviews: [],
+    nowMs: BASE_TIME,
+  });
+  assert.equal(result.shouldTrigger, false);
+  assert.match(result.reason, /already reviewed the last commit/i);
+});
+
 test('buildSummaryMarkdown formats empty and populated records cleanly', () => {
   const emptyMd = buildSummaryMarkdown({
     runAtIso: '2026-11-20T06:00:00.000Z',

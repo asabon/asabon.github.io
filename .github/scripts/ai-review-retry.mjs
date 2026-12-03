@@ -10,6 +10,16 @@ const LABEL_CHANGES_REQUESTED = 'ai: changes-requested';
 const LABEL_NOT_REVIEWED = 'ai: not-reviewed';
 const TARGET_LABELS = [LABEL_SKIPPED, LABEL_CHANGES_REQUESTED, LABEL_NOT_REVIEWED];
 const TRIGGER_COMMENT_BODY = '@coderabbitai review';
+const NON_RETRYABLE_CR_COMMENT_RULES = [
+  {
+    pattern: /without an assigned CodeRabbit review seat/i,
+    reason: 'Skipping: PR was authored by a bot without an assigned CodeRabbit review seat.',
+  },
+  {
+    pattern: /already reviewed the last commit|does not re-review already reviewed commits/i,
+    reason: 'Skipping: CodeRabbit already reviewed the last commit (waiting for new commits).',
+  },
+];
 
 /**
  * ISO 8601 日時文字列をエポックミリ秒に変換する。無効な場合は 0 を返す。
@@ -152,20 +162,21 @@ export function evaluatePrRetry({
     };
   }
 
-  // フェイルセーフ2: ラベルが ai: skipped のまま等であっても、直近の CodeRabbit コメントが
-  // 「すでに最新コミットをレビュー済み」を示しており、新コミットがなければスキップ
-  const lastCrComment = crComments.at(-1);
-  if (
-    lastCrComment?.body &&
-    /already reviewed the last commit/i.test(lastCrComment.body) &&
-    latestAiMs > 0 &&
-    latestCommitMs <= latestAiMs
-  ) {
-    return {
-      shouldTrigger: false,
-      reason: 'Skipping: CodeRabbit already reviewed the last commit (waiting for new commits).',
-      diagnostics,
-    };
+  // フェイルセーフ2: 最新コミット以降に CodeRabbit が「レビュー済み」や「ボットのシート未割り当て」など
+  // 再キックしてもレビューされないコメントを返している場合はスキップ
+  if (latestAiMs > 0 && latestCommitMs <= latestAiMs) {
+    const crCommentsSinceLatestCommit = crComments.filter(
+      (c) => parseTimestampMs(c.created_at) >= latestCommitMs,
+    );
+    for (const rule of NON_RETRYABLE_CR_COMMENT_RULES) {
+      if (crCommentsSinceLatestCommit.some((c) => rule.pattern.test(c.body ?? ''))) {
+        return {
+          shouldTrigger: false,
+          reason: rule.reason,
+          diagnostics,
+        };
+      }
+    }
   }
 
   // クールダウン判定（直近の AI アクティビティから指定分数未満の場合はスキップ）
