@@ -1,0 +1,44 @@
+name: AI Review Retry CI
+
+on:
+  pull_request:
+    paths:
+      - '.github/scripts/ai-review-retry.mjs'
+      - '.github/scripts/ai-review-retry.test.mjs'
+      - '.github/workflows/ai-review-retry.yml'
+      - '.github/workflows/ai-review-retry-ci.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/scripts/ai-review-retry.mjs'
+      - '.github/scripts/ai-review-retry.test.mjs'
+      - '.github/workflows/ai-review-retry.yml'
+      - '.github/workflows/ai-review-retry-ci.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Syntax check
+        run: |
+          node --check .github/scripts/ai-review-retry.mjs
+          node --check .github/scripts/ai-review-retry.test.mjs
+
+      - name: Run unit tests
+        run: node --test .github/scripts/ai-review-retry.test.mjs
