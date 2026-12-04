@@ -16,7 +16,7 @@ const NON_RETRYABLE_CR_COMMENT_RULES = [
     reason: 'Skipping: PR was authored by a bot without an assigned CodeRabbit review seat.',
   },
   {
-    pattern: /already reviewed the last commit|does not re-review already reviewed commits/i,
+    pattern: /already reviewed the last commit|<summary>Action not completed<\/summary>[\s\S]*?\bReview skipped\./i,
     reason: 'Skipping: CodeRabbit already reviewed the last commit (waiting for new commits).',
   },
 ];

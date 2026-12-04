@@ -281,14 +281,14 @@ test('failsafe skips when CodeRabbit skipped due to bot without an assigned revi
   assert.match(result.reason, /without an assigned CodeRabbit review seat/i);
 });
 
-test('failsafe skips when CodeRabbit replies "does not re-review already reviewed commits"', () => {
+test('failsafe skips when CodeRabbit replies "Action not completed" with "Review skipped."', () => {
   const result = evaluatePrRetry({
     labels: ['ai: not-reviewed'],
     latestCommitDate: isoAt(-120),
     comments: [
       {
         user: { login: 'coderabbitai[bot]' },
-        body: 'Review skipped.\n\n> Note: CodeRabbit is an incremental review system and does not re-review already reviewed commits. This command is applicable only when automatic reviews are paused.',
+        body: '<details>\n<summary>Action not completed</summary>\n<dl>\n<dd>\n<br>\n\nReview skipped.\n\n> Note: CodeRabbit is an incremental review system and does not re-review already reviewed commits. This command is applicable only when automatic reviews are paused.\n\n</dd>\n</dl>\n</details>',
         created_at: isoAt(-60),
       },
     ],
@@ -297,6 +297,24 @@ test('failsafe skips when CodeRabbit replies "does not re-review already reviewe
   });
   assert.equal(result.shouldTrigger, false);
   assert.match(result.reason, /already reviewed the last commit/i);
+});
+
+test('triggers when CodeRabbit replies "Review rate limited." with incremental review note after cooldown', () => {
+  const result = evaluatePrRetry({
+    labels: ['ai: skipped'],
+    latestCommitDate: isoAt(-120),
+    comments: [
+      {
+        user: { login: 'coderabbitai[bot]' },
+        body: '<details>\n<summary>Action not completed</summary>\n<dl>\n<dd>\n<br>\n\nReview rate limited.\n\n> Note: CodeRabbit is an incremental review system and does not re-review already reviewed commits. This command is applicable only when automatic reviews are paused.\n\n</dd>\n</dl>\n</details>',
+        created_at: isoAt(-60),
+      },
+    ],
+    reviews: [],
+    nowMs: BASE_TIME,
+  });
+  assert.equal(result.shouldTrigger, true);
+  assert.equal(result.diagnostics.latestAiSource, 'cr_comment');
 });
 
 test('buildSummaryMarkdown formats empty and populated records cleanly', () => {
