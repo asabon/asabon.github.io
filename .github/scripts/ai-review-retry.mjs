@@ -10,6 +10,7 @@ const LABEL_CHANGES_REQUESTED = 'ai: changes-requested';
 const LABEL_NOT_REVIEWED = 'ai: not-reviewed';
 const TARGET_LABELS = [LABEL_SKIPPED, LABEL_CHANGES_REQUESTED, LABEL_NOT_REVIEWED];
 const TRIGGER_COMMENT_BODY = '@coderabbitai review';
+const GH_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
 const NON_RETRYABLE_CR_COMMENT_RULES = [
   {
     pattern: /without an assigned CodeRabbit review seat/i,
@@ -287,7 +288,10 @@ export function buildSummaryMarkdown({ runAtIso, cooldownMinutes, records }) {
  * @returns {string}
  */
 function runGh(args) {
-  return execFileSync('gh', args, { encoding: 'utf8' }).trim();
+  return execFileSync('gh', args, {
+    encoding: 'utf8',
+    maxBuffer: GH_MAX_BUFFER_BYTES,
+  }).trim();
 }
 
 /**
@@ -302,8 +306,7 @@ function runGhJson(args) {
 
 /**
  * 指定オーナー配下の対象オープン PR（重複排除・古い順ソート済み）を検索する。
- * Secondary rate limit 回避のため 1 オーナーにつき 1 回の検索で全オープン PR を取得し、
- * ローカルで対象ラベルをフィルタする。
+ * サーバー側で対象ラベルの OR 検索＋ページネーションを行い、1 オーナー 1 回の検索で漏れなく取得する。
  * @param {string} owner
  * @returns {Array<{ repo: string, number: number, updatedAtMs: number }>}
  */
@@ -311,29 +314,34 @@ function searchTargetPrs(owner) {
   const seen = new Set();
   const targets = [];
 
-  const prs =
+  const labelQuery = TARGET_LABELS.map((l) => `"${l}"`).join(',');
+  const q = `is:open is:pr is:public user:${owner} label:${labelQuery}`;
+
+  const pages =
     runGhJson([
-      'search',
-      'prs',
-      '--owner',
-      owner,
-      '--state',
-      'open',
-      '--visibility',
-      'public',
-      '--limit',
-      '100',
-      '--json',
-      'repository,number,labels,updatedAt',
+      'api',
+      '--paginate',
+      '--slurp',
+      '-X',
+      'GET',
+      'search/issues',
+      '-f',
+      `q=${q}`,
+      '-f',
+      'per_page=100',
     ]) ?? [];
 
-  for (const pr of prs) {
-    const repo = pr.repository?.nameWithOwner;
-    const number = pr.number;
-    if (!repo || !number) continue;
+  const items = Array.isArray(pages)
+    ? pages.flatMap((page) => page?.items ?? [])
+    : [];
 
-    const prLabels = (pr.labels ?? []).map((l) => l.name);
-    if (!prLabels.some((name) => TARGET_LABELS.includes(name))) continue;
+  for (const item of items) {
+    const repo = item.repository_url?.replace(
+      /^https:\/\/api\.github\.com\/repos\//,
+      '',
+    );
+    const number = item.number;
+    if (!repo || !number) continue;
 
     const key = `${repo}#${number}`;
     if (seen.has(key)) continue;
@@ -341,7 +349,7 @@ function searchTargetPrs(owner) {
     targets.push({
       repo,
       number,
-      updatedAtMs: parseTimestampMs(pr.updatedAt),
+      updatedAtMs: parseTimestampMs(item.updated_at),
     });
   }
 
@@ -363,6 +371,7 @@ function searchTargetPrs(owner) {
  *   updatedAtMs: number,
  *   result: ReturnType<typeof evaluatePrRetry>,
  * }>} params.evaluatedPrs
+ * @param {Set<string>} [params.failedRepos]
  * @param {number} [params.nowMs]
  * @param {number} [params.cooldownMinutes]
  * @returns {{
@@ -373,6 +382,7 @@ function searchTargetPrs(owner) {
  */
 export function selectNextPrToTrigger({
   evaluatedPrs,
+  failedRepos = new Set(),
   nowMs = Date.now(),
   cooldownMinutes = DEFAULT_COOLDOWN_MINUTES,
 }) {
@@ -390,6 +400,14 @@ export function selectNextPrToTrigger({
   const skipped = [];
 
   for (const item of evaluatedPrs) {
+    if (failedRepos.has(item.repo)) {
+      skipped.push({
+        ...item,
+        reason: `Skipping: Excluded because another PR evaluation failed in ${item.repo}.`,
+      });
+      continue;
+    }
+
     if (!item.result.shouldTrigger) {
       skipped.push({ ...item, reason: item.result.reason });
       continue;
@@ -492,59 +510,76 @@ export function main() {
   );
 
   const evaluatedPrs = [];
+  const failedRepos = new Set();
+  /** @type {Parameters<typeof buildSummaryMarkdown>[0]['records']} */
+  const failedRecords = [];
 
   for (const { repo, number, updatedAtMs } of allCandidates) {
     console.log(`--- Checking ${repo} #${number} ---`);
 
-    const prData =
-      runGhJson([
-        'pr',
-        'view',
-        String(number),
-        '--repo',
+    try {
+      const prData =
+        runGhJson([
+          'pr',
+          'view',
+          String(number),
+          '--repo',
+          repo,
+          '--json',
+          'labels,commits',
+        ]) ?? {};
+
+      const labels = (prData.labels ?? []).map((l) => l.name);
+      const latestCommitDate = prData.commits?.at(-1)?.committedDate ?? null;
+
+      const comments = fetchPaginatedArray(`repos/${repo}/issues/${number}/comments`);
+      const reviews = fetchPaginatedArray(`repos/${repo}/pulls/${number}/reviews`);
+
+      const result = evaluatePrRetry({
+        labels,
+        latestCommitDate,
+        comments,
+        reviews,
+        nowMs,
+        cooldownMinutes,
+        commitGraceMinutes,
+      });
+
+      const { diagnostics } = result;
+      const elapsedStr =
+        diagnostics.cooldownElapsedMin !== null
+          ? `${diagnostics.cooldownElapsedMin}m ago`
+          : 'n/a';
+      console.log(`  Labels: ${diagnostics.labels.join(', ') || '(none)'}`);
+      console.log(`  Latest commit: ${diagnostics.latestCommitIso}`);
+      console.log(
+        `  Latest AI activity: ${diagnostics.latestAiIso} (source: ${diagnostics.latestAiSource}, elapsed: ${elapsedStr})`,
+      );
+
+      evaluatedPrs.push({ repo, number, updatedAtMs, result });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const firstLine = message.split('\n')[0] || 'Unknown error';
+      console.error(`  Error evaluating ${repo}#${number}: ${firstLine}`);
+      failedRepos.add(repo);
+      failedRecords.push({
         repo,
-        '--json',
-        'labels,commits',
-      ]) ?? {};
-
-    const labels = (prData.labels ?? []).map((l) => l.name);
-    const latestCommitDate = prData.commits?.at(-1)?.committedDate ?? null;
-
-    const comments = fetchPaginatedArray(`repos/${repo}/issues/${number}/comments`);
-    const reviews = fetchPaginatedArray(`repos/${repo}/pulls/${number}/reviews`);
-
-    const result = evaluatePrRetry({
-      labels,
-      latestCommitDate,
-      comments,
-      reviews,
-      nowMs,
-      cooldownMinutes,
-      commitGraceMinutes,
-    });
-
-    const { diagnostics } = result;
-    const elapsedStr =
-      diagnostics.cooldownElapsedMin !== null
-        ? `${diagnostics.cooldownElapsedMin}m ago`
-        : 'n/a';
-    console.log(`  Labels: ${diagnostics.labels.join(', ') || '(none)'}`);
-    console.log(`  Latest commit: ${diagnostics.latestCommitIso}`);
-    console.log(
-      `  Latest AI activity: ${diagnostics.latestAiIso} (source: ${diagnostics.latestAiSource}, elapsed: ${elapsedStr})`,
-    );
-
-    evaluatedPrs.push({ repo, number, updatedAtMs, result });
+        number,
+        action: 'Skipped',
+        reason: `Evaluation failed: ${firstLine}`,
+      });
+    }
   }
 
   const { selected, deferred, skipped } = selectNextPrToTrigger({
     evaluatedPrs,
+    failedRepos,
     nowMs,
     cooldownMinutes,
   });
 
   /** @type {Parameters<typeof buildSummaryMarkdown>[0]['records']} */
-  const records = [];
+  const records = [...failedRecords];
 
   for (const item of skipped) {
     console.log(`  Decision (${item.repo}#${item.number}): ${item.reason}`);

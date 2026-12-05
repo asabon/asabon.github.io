@@ -513,3 +513,42 @@ test('selectNextPrToTrigger returns null when only repo in cooldown has another 
   assert.equal(deferred.length, 0);
   assert.equal(skipped.length, 2);
 });
+
+test('selectNextPrToTrigger excludes repositories in failedRepos while keeping healthy repos', () => {
+  const repo1Pr2 = {
+    repo: 'asabon/repo-1',
+    number: 2,
+    updatedAtMs: BASE_TIME - 120 * MIN,
+    result: evaluatePrRetry({
+      labels: ['ai: not-reviewed'],
+      latestCommitDate: isoAt(-120),
+      comments: [],
+      reviews: [],
+      nowMs: BASE_TIME,
+    }),
+  };
+  const repo2Pr1 = {
+    repo: 'asabon/repo-2',
+    number: 1,
+    updatedAtMs: BASE_TIME - 60 * MIN,
+    result: evaluatePrRetry({
+      labels: ['ai: not-reviewed'],
+      latestCommitDate: isoAt(-60),
+      comments: [],
+      reviews: [],
+      nowMs: BASE_TIME,
+    }),
+  };
+
+  const { selected, deferred, skipped } = selectNextPrToTrigger({
+    evaluatedPrs: [repo1Pr2, repo2Pr1],
+    failedRepos: new Set(['asabon/repo-1']),
+    nowMs: BASE_TIME,
+    cooldownMinutes: 55,
+  });
+
+  assert.equal(selected?.repo, 'asabon/repo-2');
+  assert.equal(deferred.length, 0);
+  assert.equal(skipped.length, 1);
+  assert.match(skipped[0].reason, /evaluation failed in asabon\/repo-1/);
+});
