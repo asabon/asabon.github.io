@@ -76,6 +76,36 @@ function resolveLatestAiActivity({ lastTriggerMs, lastCrCommentMs, lastCrReviewM
 }
 
 /**
+ * コメント・レビュー配列から直近の AI アクティビティ時刻（ミリ秒）と発生元を抽出する。
+ * @param {{
+ *   comments: Array<{ user?: { login?: string }, body?: string, created_at?: string }>,
+ *   reviews: Array<{ user?: { login?: string }, submitted_at?: string }>,
+ * }} params
+ * @returns {{ latestAiMs: number, latestAiSource: 'trigger' | 'cr_comment' | 'cr_review' | 'none' }}
+ */
+export function extractLatestAiActivity({ comments, reviews }) {
+  const triggerComments = comments.filter((c) =>
+    (c.body ?? '').includes(TRIGGER_COMMENT_BODY),
+  );
+  const crComments = comments.filter((c) =>
+    /coderabbitai/i.test(c.user?.login ?? ''),
+  );
+  const crReviews = reviews.filter((r) =>
+    /coderabbitai/i.test(r.user?.login ?? ''),
+  );
+
+  const lastTriggerMs = getLatestTimestampMs(triggerComments, (c) => c.created_at);
+  const lastCrCommentMs = getLatestTimestampMs(crComments, (c) => c.created_at);
+  const lastCrReviewMs = getLatestTimestampMs(crReviews, (r) => r.submitted_at);
+
+  return resolveLatestAiActivity({
+    lastTriggerMs,
+    lastCrCommentMs,
+    lastCrReviewMs,
+  });
+}
+
+/**
  * PR の現在の状態からレビュー再キックを実行すべきか判定する。
  *
  * @param {object} params
@@ -112,9 +142,6 @@ export function evaluatePrRetry({
   const hasChangesRequested = labels.includes(LABEL_CHANGES_REQUESTED);
   const latestCommitMs = parseTimestampMs(latestCommitDate);
 
-  const triggerComments = comments.filter((c) =>
-    (c.body ?? '').includes(TRIGGER_COMMENT_BODY),
-  );
   const crComments = comments.filter((c) =>
     /coderabbitai/i.test(c.user?.login ?? ''),
   );
@@ -122,13 +149,10 @@ export function evaluatePrRetry({
     /coderabbitai/i.test(r.user?.login ?? ''),
   );
 
-  const lastTriggerMs = getLatestTimestampMs(triggerComments, (c) => c.created_at);
-  const lastCrCommentMs = getLatestTimestampMs(crComments, (c) => c.created_at);
   const lastCrReviewMs = getLatestTimestampMs(crReviews, (r) => r.submitted_at);
-  const { latestAiMs, latestAiSource } = resolveLatestAiActivity({
-    lastTriggerMs,
-    lastCrCommentMs,
-    lastCrReviewMs,
+  const { latestAiMs, latestAiSource } = extractLatestAiActivity({
+    comments,
+    reviews,
   });
 
   const cooldownElapsedMin =
@@ -305,17 +329,13 @@ function runGhJson(args) {
 }
 
 /**
- * 指定オーナー配下の対象オープン PR（重複排除・古い順ソート済み）を検索する。
- * サーバー側で対象ラベルの OR 検索＋ページネーションを行い、1 オーナー 1 回の検索で漏れなく取得する。
- * @param {string} owner
+ * GitHub Search API (search/issues) でクエリに一致する PR 一覧（重複排除・古い順ソート済み）を取得する。
+ * @param {string} q
  * @returns {Array<{ repo: string, number: number, updatedAtMs: number }>}
  */
-function searchTargetPrs(owner) {
+function searchPrsByQuery(q) {
   const seen = new Set();
   const targets = [];
-
-  const labelQuery = TARGET_LABELS.map((l) => `"${l}"`).join(',');
-  const q = `is:open is:pr is:public user:${owner} label:${labelQuery}`;
 
   const pages =
     runGhJson([
@@ -361,6 +381,31 @@ function searchTargetPrs(owner) {
 }
 
 /**
+ * 指定オーナー配下の対象オープン PR（重複排除・古い順ソート済み）を検索する。
+ * サーバー側で対象ラベルの OR 検索＋ページネーションを行い、1 オーナー 1 回の検索で漏れなく取得する。
+ * @param {string} owner
+ * @returns {Array<{ repo: string, number: number, updatedAtMs: number }>}
+ */
+function searchTargetPrs(owner) {
+  const labelQuery = TARGET_LABELS.map((l) => `"${l}"`).join(',');
+  return searchPrsByQuery(
+    `is:open is:pr is:public user:${owner} label:${labelQuery}`,
+  );
+}
+
+/**
+ * 指定オーナー配下で直近（sinceIso 以降）に更新されたオープン PR を検索する。
+ * @param {string} owner
+ * @param {string} sinceIso
+ * @returns {Array<{ repo: string, number: number, updatedAtMs: number }>}
+ */
+function searchRecentOpenPrs(owner, sinceIso) {
+  return searchPrsByQuery(
+    `is:open is:pr is:public user:${owner} updated:>=${sinceIso}`,
+  );
+}
+
+/**
  * 評価済みの候補 PR 群から、リポジトリ単位クールダウンと公平性（待機時間順）を考慮して
  * 次にレビューをトリガーする 1 件を選択する。
  *
@@ -372,6 +417,7 @@ function searchTargetPrs(owner) {
  *   result: ReturnType<typeof evaluatePrRetry>,
  * }>} params.evaluatedPrs
  * @param {Set<string>} [params.failedRepos]
+ * @param {Map<string, number>} [params.externalRepoLatestAiMs]
  * @param {number} [params.nowMs]
  * @param {number} [params.cooldownMinutes]
  * @returns {{
@@ -383,10 +429,11 @@ function searchTargetPrs(owner) {
 export function selectNextPrToTrigger({
   evaluatedPrs,
   failedRepos = new Set(),
+  externalRepoLatestAiMs = new Map(),
   nowMs = Date.now(),
   cooldownMinutes = DEFAULT_COOLDOWN_MINUTES,
 }) {
-  const repoLatestAiMs = new Map();
+  const repoLatestAiMs = new Map(externalRepoLatestAiMs);
   for (const item of evaluatedPrs) {
     const aiMs = item.result.diagnostics.latestAiMs ?? 0;
     const prev = repoLatestAiMs.get(item.repo) ?? 0;
@@ -511,8 +558,62 @@ export function main() {
 
   const evaluatedPrs = [];
   const failedRepos = new Set();
+  const externalRepoLatestAiMs = new Map();
   /** @type {Parameters<typeof buildSummaryMarkdown>[0]['records']} */
   const failedRecords = [];
+
+  if (allCandidates.length > 0) {
+    const candidateRepos = new Set(allCandidates.map((p) => p.repo));
+    const candidateKeys = new Set(allCandidates.map((p) => `${p.repo}#${p.number}`));
+    const candidateOwners = new Set(
+      allCandidates.map((p) => p.repo.split('/')[0]).filter(Boolean),
+    );
+    const sinceIso = new Date(nowMs - cooldownMinutes * 60 * 1000)
+      .toISOString()
+      .replace(/\.\d{3}Z$/, 'Z');
+
+    for (const owner of candidateOwners) {
+      let recentPrs = [];
+      try {
+        recentPrs = searchRecentOpenPrs(owner, sinceIso);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const firstLine = message.split('\n')[0] || 'Unknown error';
+        console.error(
+          `  Error searching recent open PRs for ${owner}: ${firstLine}`,
+        );
+        for (const repo of candidateRepos) {
+          if (repo.startsWith(`${owner}/`)) {
+            failedRepos.add(repo);
+          }
+        }
+        continue;
+      }
+
+      for (const { repo, number } of recentPrs) {
+        if (!candidateRepos.has(repo) || candidateKeys.has(`${repo}#${number}`)) {
+          continue;
+        }
+
+        try {
+          const comments = fetchPaginatedArray(`repos/${repo}/issues/${number}/comments`);
+          const reviews = fetchPaginatedArray(`repos/${repo}/pulls/${number}/reviews`);
+          const { latestAiMs } = extractLatestAiActivity({ comments, reviews });
+          const prev = externalRepoLatestAiMs.get(repo) ?? 0;
+          if (latestAiMs > prev) {
+            externalRepoLatestAiMs.set(repo, latestAiMs);
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          const firstLine = message.split('\n')[0] || 'Unknown error';
+          console.error(
+            `  Error checking recent non-target PR ${repo}#${number}: ${firstLine}`,
+          );
+          failedRepos.add(repo);
+        }
+      }
+    }
+  }
 
   for (const { repo, number, updatedAtMs } of allCandidates) {
     console.log(`--- Checking ${repo} #${number} ---`);
@@ -574,6 +675,7 @@ export function main() {
   const { selected, deferred, skipped } = selectNextPrToTrigger({
     evaluatedPrs,
     failedRepos,
+    externalRepoLatestAiMs,
     nowMs,
     cooldownMinutes,
   });
