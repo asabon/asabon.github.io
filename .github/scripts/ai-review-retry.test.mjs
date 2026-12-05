@@ -4,6 +4,7 @@ import {
   buildSummaryMarkdown,
   evaluatePrRetry,
   parseTimestampMs,
+  selectNextPrToTrigger,
 } from './ai-review-retry.mjs';
 
 const MIN = 60 * 1000;
@@ -365,4 +366,150 @@ test('buildSummaryMarkdown formats empty and populated records cleanly', () => {
   assert.match(populatedMd, /\[asabon\/vajra#6\]/);
   assert.match(populatedMd, /\[Triggered\]\(https:\/\/github\.com\/asabon\/agq-hud\/pull\/10#issuecomment-1\)/);
   assert.match(populatedMd, /\| Deferred \|/);
+});
+
+test('selectNextPrToTrigger enforces repo-level cooldown and picks another repo', () => {
+  const repo1Pr1 = {
+    repo: 'asabon/repo-1',
+    number: 1,
+    updatedAtMs: BASE_TIME - 100 * MIN,
+    result: evaluatePrRetry({
+      labels: ['ai: changes-requested'],
+      latestCommitDate: isoAt(-120),
+      comments: [],
+      reviews: [{ user: { login: 'coderabbitai[bot]' }, submitted_at: isoAt(-20) }],
+      nowMs: BASE_TIME,
+    }),
+  };
+  const repo1Pr2 = {
+    repo: 'asabon/repo-1',
+    number: 2,
+    updatedAtMs: BASE_TIME - 90 * MIN,
+    result: evaluatePrRetry({
+      labels: ['ai: not-reviewed'],
+      latestCommitDate: isoAt(-90),
+      comments: [],
+      reviews: [],
+      nowMs: BASE_TIME,
+    }),
+  };
+  const repo2Pr1 = {
+    repo: 'asabon/repo-2',
+    number: 1,
+    updatedAtMs: BASE_TIME - 80 * MIN,
+    result: evaluatePrRetry({
+      labels: ['ai: skipped'],
+      latestCommitDate: isoAt(-120),
+      comments: [
+        {
+          user: { login: 'coderabbitai[bot]' },
+          body: 'Review rate limited.',
+          created_at: isoAt(-60),
+        },
+      ],
+      reviews: [],
+      nowMs: BASE_TIME,
+    }),
+  };
+
+  const { selected, deferred, skipped } = selectNextPrToTrigger({
+    evaluatedPrs: [repo1Pr1, repo1Pr2, repo2Pr1],
+    nowMs: BASE_TIME,
+    cooldownMinutes: 55,
+  });
+
+  assert.equal(selected?.repo, 'asabon/repo-2');
+  assert.equal(selected?.number, 1);
+  assert.equal(deferred.length, 0);
+  assert.equal(skipped.length, 2);
+  assert.match(
+    skipped.find((s) => s.number === 2)?.reason ?? '',
+    /Another PR in asabon\/repo-1 had AI activity 20m ago/,
+  );
+});
+
+test('selectNextPrToTrigger prioritizes repo/PR waiting longest to prevent starvation', () => {
+  const repo1 = {
+    repo: 'asabon/a-repo',
+    number: 1,
+    updatedAtMs: BASE_TIME - 60 * MIN,
+    result: evaluatePrRetry({
+      labels: ['ai: skipped'],
+      latestCommitDate: isoAt(-120),
+      comments: [
+        {
+          user: { login: 'coderabbitai[bot]' },
+          body: 'Review rate limited.',
+          created_at: isoAt(-60),
+        },
+      ],
+      reviews: [],
+      nowMs: BASE_TIME,
+    }),
+  };
+  const repo2 = {
+    repo: 'asabon/z-repo',
+    number: 1,
+    updatedAtMs: BASE_TIME - 120 * MIN,
+    result: evaluatePrRetry({
+      labels: ['ai: skipped'],
+      latestCommitDate: isoAt(-180),
+      comments: [
+        {
+          user: { login: 'coderabbitai[bot]' },
+          body: 'Review rate limited.',
+          created_at: isoAt(-120),
+        },
+      ],
+      reviews: [],
+      nowMs: BASE_TIME,
+    }),
+  };
+
+  const { selected, deferred } = selectNextPrToTrigger({
+    evaluatedPrs: [repo1, repo2],
+    nowMs: BASE_TIME,
+    cooldownMinutes: 55,
+  });
+
+  assert.equal(selected?.repo, 'asabon/z-repo');
+  assert.equal(deferred.length, 1);
+  assert.equal(deferred[0].repo, 'asabon/a-repo');
+});
+
+test('selectNextPrToTrigger returns null when only repo in cooldown has another PR', () => {
+  const repo1Pr1 = {
+    repo: 'asabon/repo-1',
+    number: 1,
+    updatedAtMs: BASE_TIME - 20 * MIN,
+    result: evaluatePrRetry({
+      labels: ['ai: changes-requested'],
+      latestCommitDate: isoAt(-60),
+      comments: [{ user: { login: 'asabon' }, body: '@coderabbitai review', created_at: isoAt(-20) }],
+      reviews: [],
+      nowMs: BASE_TIME,
+    }),
+  };
+  const repo1Pr2 = {
+    repo: 'asabon/repo-1',
+    number: 2,
+    updatedAtMs: BASE_TIME - 120 * MIN,
+    result: evaluatePrRetry({
+      labels: ['ai: not-reviewed'],
+      latestCommitDate: isoAt(-120),
+      comments: [],
+      reviews: [],
+      nowMs: BASE_TIME,
+    }),
+  };
+
+  const { selected, deferred, skipped } = selectNextPrToTrigger({
+    evaluatedPrs: [repo1Pr1, repo1Pr2],
+    nowMs: BASE_TIME,
+    cooldownMinutes: 55,
+  });
+
+  assert.equal(selected, null);
+  assert.equal(deferred.length, 0);
+  assert.equal(skipped.length, 2);
 });

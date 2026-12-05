@@ -92,6 +92,7 @@ function resolveLatestAiActivity({ lastTriggerMs, lastCrCommentMs, lastCrReviewM
  *     labels: string[],
  *     latestCommitIso: string,
  *     latestAiIso: string,
+ *     latestAiMs: number,
  *     latestAiSource: 'trigger' | 'cr_comment' | 'cr_review' | 'none',
  *     cooldownElapsedMin: number | null,
  *   }
@@ -136,6 +137,7 @@ export function evaluatePrRetry({
     labels,
     latestCommitIso: latestCommitMs > 0 ? new Date(latestCommitMs).toISOString() : 'none',
     latestAiIso: latestAiMs > 0 ? new Date(latestAiMs).toISOString() : 'none',
+    latestAiMs,
     latestAiSource,
     cooldownElapsedMin,
   };
@@ -299,45 +301,134 @@ function runGhJson(args) {
 }
 
 /**
- * 指定オーナー配下の対象オープン PR（重複排除済み）を検索する。
+ * 指定オーナー配下の対象オープン PR（重複排除・古い順ソート済み）を検索する。
+ * Secondary rate limit 回避のため 1 オーナーにつき 1 回の検索で全オープン PR を取得し、
+ * ローカルで対象ラベルをフィルタする。
  * @param {string} owner
- * @returns {Array<{ repo: string, number: number }>}
+ * @returns {Array<{ repo: string, number: number, updatedAtMs: number }>}
  */
 function searchTargetPrs(owner) {
   const seen = new Set();
   const targets = [];
 
-  for (const label of TARGET_LABELS) {
-    const prs =
-      runGhJson([
-        'search',
-        'prs',
-        '--owner',
-        owner,
-        '--state',
-        'open',
-        '--visibility',
-        'public',
-        '--label',
-        label,
-        '--json',
-        'repository,number',
-      ]) ?? [];
+  const prs =
+    runGhJson([
+      'search',
+      'prs',
+      '--owner',
+      owner,
+      '--state',
+      'open',
+      '--visibility',
+      'public',
+      '--limit',
+      '100',
+      '--json',
+      'repository,number,labels,updatedAt',
+    ]) ?? [];
 
-    for (const pr of prs) {
-      const repo = pr.repository?.nameWithOwner;
-      const number = pr.number;
-      if (!repo || !number) continue;
-      const key = `${repo}#${number}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      targets.push({ repo, number });
+  for (const pr of prs) {
+    const repo = pr.repository?.nameWithOwner;
+    const number = pr.number;
+    if (!repo || !number) continue;
+
+    const prLabels = (pr.labels ?? []).map((l) => l.name);
+    if (!prLabels.some((name) => TARGET_LABELS.includes(name))) continue;
+
+    const key = `${repo}#${number}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    targets.push({
+      repo,
+      number,
+      updatedAtMs: parseTimestampMs(pr.updatedAt),
+    });
+  }
+
+  return targets.sort(
+    (a, b) =>
+      a.updatedAtMs - b.updatedAtMs ||
+      `${a.repo}#${a.number}`.localeCompare(`${b.repo}#${b.number}`),
+  );
+}
+
+/**
+ * 評価済みの候補 PR 群から、リポジトリ単位クールダウンと公平性（待機時間順）を考慮して
+ * 次にレビューをトリガーする 1 件を選択する。
+ *
+ * @param {object} params
+ * @param {Array<{
+ *   repo: string,
+ *   number: number,
+ *   updatedAtMs: number,
+ *   result: ReturnType<typeof evaluatePrRetry>,
+ * }>} params.evaluatedPrs
+ * @param {number} [params.nowMs]
+ * @param {number} [params.cooldownMinutes]
+ * @returns {{
+ *   selected: { repo: string, number: number, updatedAtMs: number, result: ReturnType<typeof evaluatePrRetry> } | null,
+ *   deferred: Array<{ repo: string, number: number, updatedAtMs: number, result: ReturnType<typeof evaluatePrRetry> }>,
+ *   skipped: Array<{ repo: string, number: number, updatedAtMs: number, result: ReturnType<typeof evaluatePrRetry>, reason: string }>,
+ * }}
+ */
+export function selectNextPrToTrigger({
+  evaluatedPrs,
+  nowMs = Date.now(),
+  cooldownMinutes = DEFAULT_COOLDOWN_MINUTES,
+}) {
+  const repoLatestAiMs = new Map();
+  for (const item of evaluatedPrs) {
+    const aiMs = item.result.diagnostics.latestAiMs ?? 0;
+    const prev = repoLatestAiMs.get(item.repo) ?? 0;
+    if (aiMs > prev) {
+      repoLatestAiMs.set(item.repo, aiMs);
     }
   }
 
-  return targets.sort((a, b) =>
-    `${a.repo}#${a.number}`.localeCompare(`${b.repo}#${b.number}`),
-  );
+  const cooldownMs = cooldownMinutes * 60 * 1000;
+  const eligible = [];
+  const skipped = [];
+
+  for (const item of evaluatedPrs) {
+    if (!item.result.shouldTrigger) {
+      skipped.push({ ...item, reason: item.result.reason });
+      continue;
+    }
+
+    const repoAiMs = repoLatestAiMs.get(item.repo) ?? 0;
+    if (repoAiMs > 0 && nowMs - repoAiMs < cooldownMs) {
+      const repoElapsedMin = Math.floor((nowMs - repoAiMs) / 60000);
+      skipped.push({
+        ...item,
+        reason: `Skipping: Another PR in ${item.repo} had AI activity ${repoElapsedMin}m ago (Repo cooldown: ${cooldownMinutes}m).`,
+      });
+      continue;
+    }
+
+    eligible.push(item);
+  }
+
+  eligible.sort((a, b) => {
+    const repoAiDiff =
+      (repoLatestAiMs.get(a.repo) ?? 0) - (repoLatestAiMs.get(b.repo) ?? 0);
+    if (repoAiDiff !== 0) return repoAiDiff;
+
+    const prAiDiff =
+      (a.result.diagnostics.latestAiMs ?? 0) -
+      (b.result.diagnostics.latestAiMs ?? 0);
+    if (prAiDiff !== 0) return prAiDiff;
+
+    const updatedDiff = a.updatedAtMs - b.updatedAtMs;
+    if (updatedDiff !== 0) return updatedDiff;
+
+    return `${a.repo}#${a.number}`.localeCompare(`${b.repo}#${b.number}`);
+  });
+
+  return {
+    selected: eligible[0] ?? null,
+    deferred: eligible.slice(1),
+    skipped,
+  };
 }
 
 /**
@@ -372,7 +463,7 @@ export function main() {
   const nowMs = Date.now();
   const runAtIso = new Date(nowMs).toISOString();
 
-  /** @type {Array<{ repo: string, number: number }>} */
+  /** @type {Array<{ repo: string, number: number, updatedAtMs: number }>} */
   const allCandidates = [];
 
   for (const owner of DEFAULT_OWNERS) {
@@ -394,21 +485,15 @@ export function main() {
     allCandidates.push(...prList);
   }
 
-  /** @type {Parameters<typeof buildSummaryMarkdown>[0]['records']} */
-  const records = [];
-  let triggered = false;
+  allCandidates.sort(
+    (a, b) =>
+      a.updatedAtMs - b.updatedAtMs ||
+      `${a.repo}#${a.number}`.localeCompare(`${b.repo}#${b.number}`),
+  );
 
-  for (const { repo, number } of allCandidates) {
-    if (triggered) {
-      records.push({
-        repo,
-        number,
-        action: 'Deferred',
-        reason: 'Deferred to preserve 1-review-per-hour rate limit.',
-      });
-      continue;
-    }
+  const evaluatedPrs = [];
 
+  for (const { repo, number, updatedAtMs } of allCandidates) {
     console.log(`--- Checking ${repo} #${number} ---`);
 
     const prData =
@@ -449,20 +534,33 @@ export function main() {
       `  Latest AI activity: ${diagnostics.latestAiIso} (source: ${diagnostics.latestAiSource}, elapsed: ${elapsedStr})`,
     );
 
-    if (!result.shouldTrigger) {
-      console.log(`  Decision: ${result.reason}`);
-      records.push({
-        repo,
-        number,
-        action: 'Skipped',
-        ...diagnostics,
-        reason: result.reason,
-      });
-      continue;
-    }
+    evaluatedPrs.push({ repo, number, updatedAtMs, result });
+  }
 
+  const { selected, deferred, skipped } = selectNextPrToTrigger({
+    evaluatedPrs,
+    nowMs,
+    cooldownMinutes,
+  });
+
+  /** @type {Parameters<typeof buildSummaryMarkdown>[0]['records']} */
+  const records = [];
+
+  for (const item of skipped) {
+    console.log(`  Decision (${item.repo}#${item.number}): ${item.reason}`);
+    records.push({
+      repo: item.repo,
+      number: item.number,
+      action: 'Skipped',
+      ...item.result.diagnostics,
+      reason: item.reason,
+    });
+  }
+
+  if (selected) {
+    const { repo, number, result } = selected;
     if (result.reason !== 'Eligible for review retry.') {
-      console.log(`  Note: ${result.reason}`);
+      console.log(`  Note (${repo}#${number}): ${result.reason}`);
     }
 
     console.log(`  Triggering review for ${repo} #${number}...`);
@@ -480,21 +578,28 @@ export function main() {
     }
 
     console.log(
-      `Successfully triggered review for ${repo} #${number}. Stopping further triggers to preserve hourly rate limit.`,
+      `Successfully triggered review for ${repo} #${number}. Stopping further triggers to preserve rate limit.`,
     );
     records.push({
       repo,
       number,
       action: 'Triggered',
-      ...diagnostics,
+      ...result.diagnostics,
       reason: result.reason,
       commentUrl,
     });
-    triggered = true;
+  } else {
+    console.log('No PRs were eligible for review retry in this run.');
   }
 
-  if (!triggered) {
-    console.log('No PRs were eligible for review retry in this run.');
+  for (const item of deferred) {
+    records.push({
+      repo: item.repo,
+      number: item.number,
+      action: 'Deferred',
+      ...item.result.diagnostics,
+      reason: 'Deferred to preserve 1-review-per-run rate limit.',
+    });
   }
 
   if (process.env.GITHUB_STEP_SUMMARY) {
