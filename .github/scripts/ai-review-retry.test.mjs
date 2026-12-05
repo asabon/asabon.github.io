@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   buildSummaryMarkdown,
   evaluatePrRetry,
+  parseSearchIssuesPages,
   parseTimestampMs,
   selectNextPrToTrigger,
 } from './ai-review-retry.mjs';
@@ -596,5 +597,16 @@ test('selectNextPrToTrigger respects externalRepoLatestAiMs from non-target sibl
   assert.match(
     skipped[0].reason,
     /Another PR in asabon\/repo-1 had AI activity 15m ago/,
+  );
+});
+
+test('parseSearchIssuesPages throws when incomplete_results is true', () => {
+  assert.throws(
+    () =>
+      parseSearchIssuesPages([
+        { incomplete_results: false, items: [] },
+        { incomplete_results: true, items: [] },
+      ]),
+    /incomplete_results: true/,
   );
 });

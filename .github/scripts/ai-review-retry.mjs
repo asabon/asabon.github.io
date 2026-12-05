@@ -329,31 +329,21 @@ function runGhJson(args) {
 }
 
 /**
- * GitHub Search API (search/issues) でクエリに一致する PR 一覧（重複排除・古い順ソート済み）を取得する。
- * @param {string} q
+ * GitHub Search API (search/issues) のページ配列を検証し、PR 一覧（重複排除・古い順ソート済み）へ変換する。
+ * @param {any[]} pages
  * @returns {Array<{ repo: string, number: number, updatedAtMs: number }>}
  */
-function searchPrsByQuery(q) {
+export function parseSearchIssuesPages(pages) {
+  if (!Array.isArray(pages)) {
+    return [];
+  }
+  if (pages.some((page) => page?.incomplete_results)) {
+    throw new Error('GitHub search API returned incomplete_results: true.');
+  }
+
   const seen = new Set();
   const targets = [];
-
-  const pages =
-    runGhJson([
-      'api',
-      '--paginate',
-      '--slurp',
-      '-X',
-      'GET',
-      'search/issues',
-      '-f',
-      `q=${q}`,
-      '-f',
-      'per_page=100',
-    ]) ?? [];
-
-  const items = Array.isArray(pages)
-    ? pages.flatMap((page) => page?.items ?? [])
-    : [];
+  const items = pages.flatMap((page) => page?.items ?? []);
 
   for (const item of items) {
     const repo = item.repository_url?.replace(
@@ -381,6 +371,29 @@ function searchPrsByQuery(q) {
 }
 
 /**
+ * GitHub Search API (search/issues) でクエリに一致する PR 一覧を取得する。
+ * @param {string} q
+ * @returns {Array<{ repo: string, number: number, updatedAtMs: number }>}
+ */
+function searchPrsByQuery(q) {
+  const pages =
+    runGhJson([
+      'api',
+      '--paginate',
+      '--slurp',
+      '-X',
+      'GET',
+      'search/issues',
+      '-f',
+      `q=${q}`,
+      '-f',
+      'per_page=100',
+    ]) ?? [];
+
+  return parseSearchIssuesPages(pages);
+}
+
+/**
  * 指定オーナー配下の対象オープン PR（重複排除・古い順ソート済み）を検索する。
  * サーバー側で対象ラベルの OR 検索＋ページネーションを行い、1 オーナー 1 回の検索で漏れなく取得する。
  * @param {string} owner
@@ -394,14 +407,14 @@ function searchTargetPrs(owner) {
 }
 
 /**
- * 指定オーナー配下で直近（sinceIso 以降）に更新されたオープン PR を検索する。
+ * 指定オーナー配下で直近（sinceIso 以降）に更新された PR（クローズ・マージ済み含む）を検索する。
  * @param {string} owner
  * @param {string} sinceIso
  * @returns {Array<{ repo: string, number: number, updatedAtMs: number }>}
  */
-function searchRecentOpenPrs(owner, sinceIso) {
+function searchRecentPrs(owner, sinceIso) {
   return searchPrsByQuery(
-    `is:open is:pr is:public user:${owner} updated:>=${sinceIso}`,
+    `is:pr is:public user:${owner} updated:>=${sinceIso}`,
   );
 }
 
@@ -575,12 +588,12 @@ export function main() {
     for (const owner of candidateOwners) {
       let recentPrs = [];
       try {
-        recentPrs = searchRecentOpenPrs(owner, sinceIso);
+        recentPrs = searchRecentPrs(owner, sinceIso);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         const firstLine = message.split('\n')[0] || 'Unknown error';
         console.error(
-          `  Error searching recent open PRs for ${owner}: ${firstLine}`,
+          `  Error searching recent PRs for ${owner}: ${firstLine}`,
         );
         for (const repo of candidateRepos) {
           if (repo.startsWith(`${owner}/`)) {
