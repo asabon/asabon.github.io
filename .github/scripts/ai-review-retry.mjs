@@ -306,6 +306,11 @@ export function buildSummaryMarkdown({ runAtIso, cooldownMinutes, records }) {
   return lines.join('\n');
 }
 
+function formatErrorFirstLine(error) {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.split('\n')[0] || 'Unknown error';
+}
+
 /**
  * gh CLI を実行して標準出力を返す。
  * @param {string[]} args
@@ -551,7 +556,16 @@ export function main() {
     );
     console.log('==================================================');
 
-    const prList = searchTargetPrs(owner);
+    let prList = [];
+    try {
+      prList = searchTargetPrs(owner);
+    } catch (error) {
+      console.error(
+        `  Error searching target PRs for ${owner}: ${formatErrorFirstLine(error)}`,
+      );
+      continue;
+    }
+
     if (prList.length === 0) {
       console.log(`No target PRs found for ${owner}.`);
       continue;
@@ -590,10 +604,8 @@ export function main() {
       try {
         recentPrs = searchRecentPrs(owner, sinceIso);
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        const firstLine = message.split('\n')[0] || 'Unknown error';
         console.error(
-          `  Error searching recent PRs for ${owner}: ${firstLine}`,
+          `  Error searching recent PRs for ${owner}: ${formatErrorFirstLine(error)}`,
         );
         for (const repo of candidateRepos) {
           if (repo.startsWith(`${owner}/`)) {
@@ -617,10 +629,8 @@ export function main() {
             externalRepoLatestAiMs.set(repo, latestAiMs);
           }
         } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          const firstLine = message.split('\n')[0] || 'Unknown error';
           console.error(
-            `  Error checking recent non-target PR ${repo}#${number}: ${firstLine}`,
+            `  Error checking recent non-target PR ${repo}#${number}: ${formatErrorFirstLine(error)}`,
           );
           failedRepos.add(repo);
         }
@@ -672,8 +682,7 @@ export function main() {
 
       evaluatedPrs.push({ repo, number, updatedAtMs, result });
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      const firstLine = message.split('\n')[0] || 'Unknown error';
+      const firstLine = formatErrorFirstLine(error);
       console.error(`  Error evaluating ${repo}#${number}: ${firstLine}`);
       failedRepos.add(repo);
       failedRecords.push({
