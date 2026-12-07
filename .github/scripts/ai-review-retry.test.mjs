@@ -828,3 +828,105 @@ test('selectNextPrToTrigger respects externalRepoRateLimitStates for active limi
   assert.equal(availableSelection.selected?.repo, 'asabon/repo-1');
   assert.equal(availableSelection.rateLimitCandidate, null);
 });
+
+test('evaluatePrRetry and selectNextPrToTrigger block active rate limit even when latestAiMs is 0', () => {
+  const comments = [
+    {
+      user: { login: 'asabon' },
+      body: '@coderabbitai rate limit',
+      created_at: isoAt(-2),
+    },
+    {
+      user: { login: 'coderabbitai[bot]' },
+      body: 'Your [plan](https://docs.coderabbit.ai/management/plans) includes PR reviews subject to [rate limits](https://docs.coderabbit.ai/management/plans#rate-limits). More reviews will be available in 30 minutes.',
+      created_at: isoAt(-1),
+    },
+  ];
+
+  const prEval = evaluatePrRetry({
+    labels: ['ai: skipped'],
+    latestCommitDate: isoAt(-120),
+    comments,
+    reviews: [],
+    nowMs: BASE_TIME,
+  });
+  assert.equal(prEval.diagnostics.latestAiMs, 0);
+  assert.equal(prEval.shouldTrigger, false);
+  assert.match(prEval.reason, /Rate limit active/);
+
+  const cleanPr = {
+    repo: 'asabon/repo-1',
+    number: 2,
+    updatedAtMs: BASE_TIME - 120 * MIN,
+    result: evaluatePrRetry({
+      labels: ['ai: not-reviewed'],
+      latestCommitDate: isoAt(-120),
+      comments: [],
+      reviews: [],
+      nowMs: BASE_TIME,
+    }),
+  };
+
+  const repoSelection = selectNextPrToTrigger({
+    evaluatedPrs: [cleanPr],
+    externalRepoRateLimitStates: new Map([
+      ['asabon/repo-1', extractRateLimitState(comments)],
+    ]),
+    nowMs: BASE_TIME,
+  });
+  assert.equal(repoSelection.selected, null);
+  assert.equal(repoSelection.rateLimitCandidate, null);
+  assert.match(repoSelection.skipped[0].reason, /Rate limit active in asabon\/repo-1/);
+});
+
+test('selectNextPrToTrigger promotes cooldown-only skipped PR when sibling confirms availability', () => {
+  const targetPr = {
+    repo: 'asabon/repo-1',
+    number: 1,
+    updatedAtMs: BASE_TIME - 120 * MIN,
+    result: evaluatePrRetry({
+      labels: ['ai: skipped'],
+      latestCommitDate: isoAt(-120),
+      comments: [
+        {
+          user: { login: 'asabon' },
+          body: '@coderabbitai review',
+          created_at: isoAt(-20),
+        },
+      ],
+      reviews: [],
+      nowMs: BASE_TIME,
+      cooldownMinutes: 55,
+      minCooldownMinutes: 12,
+    }),
+  };
+  assert.equal(targetPr.result.shouldTrigger, false);
+  assert.equal(targetPr.result.cooldownOnlySkip, true);
+
+  const selection = selectNextPrToTrigger({
+    evaluatedPrs: [targetPr],
+    externalRepoRateLimitStates: new Map([
+      [
+        'asabon/repo-1',
+        extractRateLimitState([
+          {
+            user: { login: 'asabon' },
+            body: '@coderabbitai rate limit',
+            created_at: isoAt(-2),
+          },
+          {
+            user: { login: 'coderabbitai[bot]' },
+            body: 'Your [plan](https://docs.coderabbit.ai/management/plans) includes PR reviews subject to [rate limits](https://docs.coderabbit.ai/management/plans#rate-limits). Reviews are available now.',
+            created_at: isoAt(-1),
+          },
+        ]),
+      ],
+    ]),
+    nowMs: BASE_TIME,
+    cooldownMinutes: 55,
+    minCooldownMinutes: 12,
+  });
+
+  assert.equal(selection.selected?.number, 1);
+  assert.equal(selection.rateLimitCandidate, null);
+});
