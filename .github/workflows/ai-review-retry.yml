@@ -30,4 +30,5 @@ jobs:
           # asabon と asabon-lab 両方にアクセス権を持つ PAT を設定
           GH_TOKEN: ${{ secrets.ORG_REVIEW_TRIGGER_PAT }}
           COOLDOWN_MINUTES: 55
+          MIN_COOLDOWN_MINUTES: 12
         run: node .github/scripts/ai-review-retry.mjs
