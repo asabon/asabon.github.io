@@ -874,7 +874,7 @@ function checkRateLimitWithPolling(repo, number) {
  * GitHub API から PR の最新状態を取得し、リトライ可否を評価する。
  * @param {string} repo
  * @param {number} number
- * @param {{ nowMs: number, cooldownMinutes: number, minCooldownMinutes: number, commitGraceMinutes: number }} options
+ * @param {{ nowMs?: number, cooldownMinutes: number, minCooldownMinutes: number, commitGraceMinutes: number }} options
  * @returns {ReturnType<typeof evaluatePrRetry>}
  */
 function evaluatePrFromGitHub(
@@ -897,13 +897,14 @@ function evaluatePrFromGitHub(
   const latestCommitDate = prData.commits?.at(-1)?.committedDate ?? null;
   const comments = fetchPaginatedArray(`repos/${repo}/issues/${number}/comments`);
   const reviews = fetchPaginatedArray(`repos/${repo}/pulls/${number}/reviews`);
+  const evaluationNowMs = nowMs ?? Date.now();
 
   return evaluatePrRetry({
     labels,
     latestCommitDate,
     comments,
     reviews,
-    nowMs,
+    nowMs: evaluationNowMs,
     cooldownMinutes,
     minCooldownMinutes,
     commitGraceMinutes,
@@ -1106,7 +1107,6 @@ export function main() {
       let refreshSkipReason = null;
       try {
         refreshedResult = evaluatePrFromGitHub(repo, number, {
-          nowMs: Date.now(),
           cooldownMinutes,
           minCooldownMinutes,
           commitGraceMinutes,
