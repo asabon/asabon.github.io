@@ -834,18 +834,29 @@ function sleepSync(ms) {
 function checkRateLimitWithPolling(repo, number) {
   const sinceMs = Date.now() - 5000;
   console.log(`  Checking rate limit via ${repo} #${number}...`);
-  const checkUrl = runGh([
-    'pr',
-    'comment',
-    String(number),
-    '--repo',
-    repo,
-    '--body',
-    RATE_LIMIT_COMMAND_BODY,
-  ]);
+  let checkUrl = '';
+  try {
+    checkUrl = runGh([
+      'pr',
+      'comment',
+      String(number),
+      '--repo',
+      repo,
+      '--body',
+      RATE_LIMIT_COMMAND_BODY,
+    ]);
+  } catch (error) {
+    console.error(
+      `  Error posting rate limit check on ${repo}#${number}: ${formatErrorFirstLine(error)}`,
+    );
+    return null;
+  }
+
   if (checkUrl) {
     console.log(`  Rate limit check URL: ${checkUrl}`);
   }
+  const commentIdMatch = checkUrl.match(/#issuecomment-(\d+)/);
+  const postedCommentId = commentIdMatch ? Number(commentIdMatch[1]) : null;
 
   const deadlineMs = Date.now() + RATE_LIMIT_POLL_TIMEOUT_MS;
   while (Date.now() < deadlineMs) {
@@ -854,8 +865,12 @@ function checkRateLimitWithPolling(repo, number) {
       const comments = fetchPaginatedArray(`repos/${repo}/issues/${number}/comments`);
       for (let i = comments.length - 1; i >= 0; i -= 1) {
         const c = comments[i];
-        if (!/coderabbitai/i.test(c.user?.login ?? '')) continue;
-        if (parseTimestampMs(c.created_at) < sinceMs) continue;
+        if (!isRateLimitQueryReply(c)) continue;
+        if (postedCommentId !== null) {
+          if (Number(c.id) <= postedCommentId) continue;
+        } else if (parseTimestampMs(c.created_at) < sinceMs) {
+          continue;
+        }
         const parsed = parseCodeRabbitRateLimitBody(c.body);
         if (parsed) return parsed;
       }
@@ -988,7 +1003,8 @@ export function main() {
     const candidateOwners = new Set(
       allCandidates.map((p) => p.repo.split('/')[0]).filter(Boolean),
     );
-    const sinceIso = new Date(nowMs - cooldownMinutes * 60 * 1000)
+    const recentWindowMinutes = Math.max(cooldownMinutes, 120);
+    const sinceIso = new Date(nowMs - recentWindowMinutes * 60 * 1000)
       .toISOString()
       .replace(/\.\d{3}Z$/, 'Z');
 
