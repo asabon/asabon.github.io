@@ -4,12 +4,17 @@ import { pathToFileURL } from 'node:url';
 
 const DEFAULT_OWNERS = ['asabon', 'asabon-lab'];
 const DEFAULT_COOLDOWN_MINUTES = 55;
+const DEFAULT_MIN_COOLDOWN_MINUTES = 12;
 const DEFAULT_COMMIT_GRACE_MINUTES = 10;
 const LABEL_SKIPPED = 'ai: skipped';
 const LABEL_CHANGES_REQUESTED = 'ai: changes-requested';
 const LABEL_NOT_REVIEWED = 'ai: not-reviewed';
 const TARGET_LABELS = [LABEL_SKIPPED, LABEL_CHANGES_REQUESTED, LABEL_NOT_REVIEWED];
 const TRIGGER_COMMENT_BODY = '@coderabbitai review';
+const RATE_LIMIT_COMMAND_BODY = '@coderabbitai rate limit';
+const RATE_LIMIT_POLL_TIMEOUT_MS = 45 * 1000;
+const RATE_LIMIT_POLL_INTERVAL_MS = 5 * 1000;
+const RATE_LIMIT_SAFETY_MARGIN_MS = 60 * 1000;
 const GH_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
 const NON_RETRYABLE_CR_COMMENT_RULES = [
   {
@@ -21,6 +26,53 @@ const NON_RETRYABLE_CR_COMMENT_RULES = [
     reason: 'Skipping: CodeRabbit already reviewed the last commit (waiting for new commits).',
   },
 ];
+
+/**
+ * CodeRabbit のコメント本文からレートリミット状態を解析する。
+ * @param {string | null | undefined} body
+ * @returns {{ status: 'available', waitMinutes: 0 } | { status: 'rate_limited', waitMinutes: number } | null}
+ */
+export function parseCodeRabbitRateLimitBody(body) {
+  if (!body) return null;
+  if (/Reviews are available now\./i.test(body)) {
+    return { status: 'available', waitMinutes: 0 };
+  }
+
+  const hmMatch = body.match(
+    /available in (\d+)\s*hours?(?:\s*(?:and\s*)?(\d+)\s*minutes?)?/i,
+  );
+  if (hmMatch) {
+    const hours = Number(hmMatch[1]);
+    const minutes = hmMatch[2] ? Number(hmMatch[2]) : 0;
+    return { status: 'rate_limited', waitMinutes: hours * 60 + minutes };
+  }
+
+  const minMatch = body.match(/available in (\d+)\s*minutes?/i);
+  if (minMatch) {
+    return { status: 'rate_limited', waitMinutes: Number(minMatch[1]) };
+  }
+
+  const secMatch = body.match(/available in (\d+)\s*seconds?/i);
+  if (secMatch) {
+    const waitMinutes = Math.max(1, Math.ceil(Number(secMatch[1]) / 60));
+    return { status: 'rate_limited', waitMinutes };
+  }
+
+  return null;
+}
+
+/**
+ * `@coderabbitai rate limit` への返信コメント（レビュー試行以外の純粋な照会返信）か判定する。
+ * @param {{ user?: { login?: string }, body?: string }} comment
+ * @returns {boolean}
+ */
+function isRateLimitQueryReply(comment) {
+  const login = comment.user?.login ?? '';
+  const body = comment.body ?? '';
+  if (!/coderabbitai/i.test(login)) return false;
+  if (/Review rate limited/i.test(body)) return false;
+  return parseCodeRabbitRateLimitBody(body) !== null;
+}
 
 /**
  * ISO 8601 日時文字列をエポックミリ秒に変換する。無効な場合は 0 を返す。
@@ -87,8 +139,8 @@ export function extractLatestAiActivity({ comments, reviews }) {
   const triggerComments = comments.filter((c) =>
     (c.body ?? '').includes(TRIGGER_COMMENT_BODY),
   );
-  const crComments = comments.filter((c) =>
-    /coderabbitai/i.test(c.user?.login ?? ''),
+  const crComments = comments.filter(
+    (c) => /coderabbitai/i.test(c.user?.login ?? '') && !isRateLimitQueryReply(c),
   );
   const crReviews = reviews.filter((r) =>
     /coderabbitai/i.test(r.user?.login ?? ''),
@@ -106,6 +158,80 @@ export function extractLatestAiActivity({ comments, reviews }) {
 }
 
 /**
+ * コメント配列から直近のレートリミット照会時刻・解除予定時刻・利用可能確認時刻を抽出する。
+ * @param {Array<{ user?: { login?: string }, body?: string, created_at?: string }>} comments
+ * @returns {{
+ *   lastRateLimitCheckMs: number,
+ *   latestReplyMs: number,
+ *   latestReplyStatus: 'available' | 'rate_limited' | 'none',
+ *   resetAtMs: number,
+ *   availableAtMs: number,
+ * }}
+ */
+export function extractRateLimitState(comments) {
+  const checkComments = comments.filter((c) =>
+    (c.body ?? '').includes(RATE_LIMIT_COMMAND_BODY),
+  );
+  const lastRateLimitCheckMs = getLatestTimestampMs(
+    checkComments,
+    (c) => c.created_at,
+  );
+
+  let latestReplyMs = 0;
+  /** @type {'available' | 'rate_limited' | 'none'} */
+  let latestReplyStatus = 'none';
+  let resetAtMs = 0;
+  let availableAtMs = 0;
+
+  for (const comment of comments) {
+    if (!/coderabbitai/i.test(comment.user?.login ?? '')) continue;
+    const parsed = parseCodeRabbitRateLimitBody(comment.body);
+    if (!parsed) continue;
+    const createdMs = parseTimestampMs(comment.created_at);
+    if (createdMs <= 0 || createdMs < latestReplyMs) continue;
+
+    latestReplyMs = createdMs;
+    latestReplyStatus = parsed.status;
+    if (parsed.status === 'available') {
+      availableAtMs = createdMs;
+      resetAtMs = 0;
+    } else {
+      // 表示分数の端数切り捨てによる境界再制限を避けるため +1分の安全マージンを加算する
+      resetAtMs =
+        createdMs + parsed.waitMinutes * 60 * 1000 + RATE_LIMIT_SAFETY_MARGIN_MS;
+      availableAtMs = 0;
+    }
+  }
+
+  return {
+    lastRateLimitCheckMs,
+    latestReplyMs,
+    latestReplyStatus,
+    resetAtMs,
+    availableAtMs,
+  };
+}
+
+/**
+ * コミット直後の待機ガード（自動レビュー進行中との重複キック防止）を判定する。
+ * @param {number} latestCommitMs
+ * @param {number} nowMs
+ * @param {number} commitGraceMinutes
+ * @returns {string | null} スキップ理由。待機不要なら null。
+ */
+function getCommitGraceSkipReason(latestCommitMs, nowMs, commitGraceMinutes) {
+  const commitGraceMs = commitGraceMinutes * 60 * 1000;
+  if (commitGraceMinutes > 0 && latestCommitMs > 0) {
+    const commitDiffMs = nowMs - latestCommitMs;
+    if (commitDiffMs >= 0 && commitDiffMs < commitGraceMs) {
+      const commitElapsedMin = Math.floor(commitDiffMs / 60000);
+      return `Skipping: Latest commit was only ${commitElapsedMin}m ago (waiting ${commitGraceMinutes}m for automatic review).`;
+    }
+  }
+  return null;
+}
+
+/**
  * PR の現在の状態からレビュー再キックを実行すべきか判定する。
  *
  * @param {object} params
@@ -115,9 +241,12 @@ export function extractLatestAiActivity({ comments, reviews }) {
  * @param {Array<{ user?: { login?: string }, submitted_at?: string }>} params.reviews
  * @param {number} [params.nowMs]
  * @param {number} [params.cooldownMinutes]
+ * @param {number} [params.minCooldownMinutes]
  * @param {number} [params.commitGraceMinutes]
  * @returns {{
  *   shouldTrigger: boolean,
+ *   needsRateLimitCheck: boolean,
+ *   cooldownOnlySkip: boolean,
  *   reason: string,
  *   diagnostics: {
  *     labels: string[],
@@ -126,6 +255,7 @@ export function extractLatestAiActivity({ comments, reviews }) {
  *     latestAiMs: number,
  *     latestAiSource: 'trigger' | 'cr_comment' | 'cr_review' | 'none',
  *     cooldownElapsedMin: number | null,
+ *     rateLimitState: ReturnType<typeof extractRateLimitState>,
  *   }
  * }}
  */
@@ -136,14 +266,15 @@ export function evaluatePrRetry({
   reviews,
   nowMs = Date.now(),
   cooldownMinutes = DEFAULT_COOLDOWN_MINUTES,
+  minCooldownMinutes = DEFAULT_MIN_COOLDOWN_MINUTES,
   commitGraceMinutes = DEFAULT_COMMIT_GRACE_MINUTES,
 }) {
   const hasSkipped = labels.includes(LABEL_SKIPPED);
   const hasChangesRequested = labels.includes(LABEL_CHANGES_REQUESTED);
   const latestCommitMs = parseTimestampMs(latestCommitDate);
 
-  const crComments = comments.filter((c) =>
-    /coderabbitai/i.test(c.user?.login ?? ''),
+  const crComments = comments.filter(
+    (c) => /coderabbitai/i.test(c.user?.login ?? '') && !isRateLimitQueryReply(c),
   );
   const crReviews = reviews.filter((r) =>
     /coderabbitai/i.test(r.user?.login ?? ''),
@@ -154,6 +285,7 @@ export function evaluatePrRetry({
     comments,
     reviews,
   });
+  const rateLimitState = extractRateLimitState(comments);
 
   const cooldownElapsedMin =
     latestAiMs > 0 ? Math.floor((nowMs - latestAiMs) / 60000) : null;
@@ -165,6 +297,7 @@ export function evaluatePrRetry({
     latestAiMs,
     latestAiSource,
     cooldownElapsedMin,
+    rateLimitState,
   };
 
   // ai: changes-requested が付いており、かつ ai: skipped でない場合:
@@ -173,6 +306,8 @@ export function evaluatePrRetry({
     if (latestAiMs > 0 && latestCommitMs <= latestAiMs) {
       return {
         shouldTrigger: false,
+        needsRateLimitCheck: false,
+        cooldownOnlySkip: false,
         reason: 'Skipping: No new commits pushed since last review/trigger (waiting for user changes).',
         diagnostics,
       };
@@ -184,6 +319,8 @@ export function evaluatePrRetry({
   if (lastCrReviewMs > 0 && latestCommitMs <= lastCrReviewMs) {
     return {
       shouldTrigger: false,
+      needsRateLimitCheck: false,
+      cooldownOnlySkip: false,
       reason: 'Skipping: CodeRabbit review already exists for the latest commit (waiting for new commits).',
       diagnostics,
     };
@@ -199,6 +336,8 @@ export function evaluatePrRetry({
       if (crCommentsSinceLatestCommit.some((c) => rule.pattern.test(c.body ?? ''))) {
         return {
           shouldTrigger: false,
+          needsRateLimitCheck: false,
+          cooldownOnlySkip: false,
           reason: rule.reason,
           diagnostics,
         };
@@ -206,31 +345,69 @@ export function evaluatePrRetry({
     }
   }
 
-  // クールダウン判定（直近の AI アクティビティから指定分数未満の場合はスキップ）
-  const cooldownMs = cooldownMinutes * 60 * 1000;
-  if (latestAiMs > 0) {
-    const diffMs = nowMs - latestAiMs;
-    if (diffMs < cooldownMs) {
-      return {
-        shouldTrigger: false,
-        reason: `Skipping: Last AI activity was only ${cooldownElapsedMin}m ago (Cooldown: ${cooldownMinutes}m).`,
-        diagnostics,
-      };
-    }
+  // コミット直後の待機ガード（自動レビュー進行中との重複キックを防止）
+  const commitGraceReason = getCommitGraceSkipReason(
+    latestCommitMs,
+    nowMs,
+    commitGraceMinutes,
+  );
+  if (commitGraceReason) {
+    return {
+      shouldTrigger: false,
+      needsRateLimitCheck: false,
+      cooldownOnlySkip: false,
+      reason: commitGraceReason,
+      diagnostics,
+    };
   }
 
-  // コミット直後の待機ガード（自動レビュー進行中との重複キックを防止）
-  const commitGraceMs = commitGraceMinutes * 60 * 1000;
-  if (commitGraceMinutes > 0 && latestCommitMs > 0) {
-    const commitDiffMs = nowMs - latestCommitMs;
-    if (commitDiffMs >= 0 && commitDiffMs < commitGraceMs) {
-      const commitElapsedMin = Math.floor(commitDiffMs / 60000);
+  // 動的クールダウン判定
+  const cooldownMs = cooldownMinutes * 60 * 1000;
+  const minCooldownMs = minCooldownMinutes * 60 * 1000;
+
+  // 1) 最低安全クールダウン未満は常に待機（レビュー生成中の重複や連続照会を防止）
+  if (latestAiMs > 0 && nowMs - latestAiMs < minCooldownMs) {
+    return {
+      shouldTrigger: false,
+      needsRateLimitCheck: false,
+      cooldownOnlySkip: false,
+      reason: `Skipping: Last AI activity was only ${cooldownElapsedMin}m ago (Cooldown: ${cooldownMinutes}m).`,
+      diagnostics,
+    };
+  }
+
+  // 2) 直近のレートリミット情報に基づく動的判定（latestAiMs === 0 の場合も含めて評価）
+  if (
+    rateLimitState.latestReplyStatus === 'rate_limited' &&
+    rateLimitState.latestReplyMs >= latestAiMs
+  ) {
+    if (nowMs < rateLimitState.resetAtMs) {
+      const remainingMin = Math.ceil((rateLimitState.resetAtMs - nowMs) / 60000);
       return {
         shouldTrigger: false,
-        reason: `Skipping: Latest commit was only ${commitElapsedMin}m ago (waiting ${commitGraceMinutes}m for automatic review).`,
+        needsRateLimitCheck: false,
+        cooldownOnlySkip: true,
+        reason: `Skipping: Rate limit active (reset in ~${remainingMin}m).`,
         diagnostics,
       };
     }
+  } else if (
+    rateLimitState.latestReplyStatus === 'available' &&
+    rateLimitState.availableAtMs > latestAiMs &&
+    nowMs - rateLimitState.availableAtMs < minCooldownMs
+  ) {
+    // 直近で「利用可能」と確認済みなら 55分を待たずに即トリガー可能
+  } else if (latestAiMs > 0 && nowMs - latestAiMs < cooldownMs) {
+    const recentlyChecked =
+      rateLimitState.lastRateLimitCheckMs > 0 &&
+      nowMs - rateLimitState.lastRateLimitCheckMs < minCooldownMs;
+    return {
+      shouldTrigger: false,
+      needsRateLimitCheck: !recentlyChecked,
+      cooldownOnlySkip: true,
+      reason: `Skipping: Last AI activity was only ${cooldownElapsedMin}m ago (Cooldown: ${cooldownMinutes}m).`,
+      diagnostics,
+    };
   }
 
   const reason =
@@ -238,7 +415,13 @@ export function evaluatePrRetry({
       ? 'Detected new commit(s) after last review for changes-requested PR.'
       : 'Eligible for review retry.';
 
-  return { shouldTrigger: true, reason, diagnostics };
+  return {
+    shouldTrigger: true,
+    needsRateLimitCheck: false,
+    cooldownOnlySkip: false,
+    reason,
+    diagnostics,
+  };
 }
 
 /**
@@ -424,6 +607,41 @@ function searchRecentPrs(owner, sinceIso) {
 }
 
 /**
+ * 2つのレートリミット状態からより新しい方の情報をマージして返す。
+ * @param {ReturnType<typeof extractRateLimitState> | undefined} prev
+ * @param {ReturnType<typeof extractRateLimitState> | undefined} next
+ * @returns {ReturnType<typeof extractRateLimitState>}
+ */
+function mergeRateLimitStates(prev, next) {
+  if (!prev) {
+    return (
+      next ?? {
+        lastRateLimitCheckMs: 0,
+        latestReplyMs: 0,
+        latestReplyStatus: 'none',
+        resetAtMs: 0,
+        availableAtMs: 0,
+      }
+    );
+  }
+  if (!next) return prev;
+
+  const useNextReply = next.latestReplyMs > prev.latestReplyMs;
+  return {
+    lastRateLimitCheckMs: Math.max(
+      prev.lastRateLimitCheckMs,
+      next.lastRateLimitCheckMs,
+    ),
+    latestReplyMs: useNextReply ? next.latestReplyMs : prev.latestReplyMs,
+    latestReplyStatus: useNextReply
+      ? next.latestReplyStatus
+      : prev.latestReplyStatus,
+    resetAtMs: useNextReply ? next.resetAtMs : prev.resetAtMs,
+    availableAtMs: useNextReply ? next.availableAtMs : prev.availableAtMs,
+  };
+}
+
+/**
  * 評価済みの候補 PR 群から、リポジトリ単位クールダウンと公平性（待機時間順）を考慮して
  * 次にレビューをトリガーする 1 件を選択する。
  *
@@ -436,10 +654,13 @@ function searchRecentPrs(owner, sinceIso) {
  * }>} params.evaluatedPrs
  * @param {Set<string>} [params.failedRepos]
  * @param {Map<string, number>} [params.externalRepoLatestAiMs]
+ * @param {Map<string, ReturnType<typeof extractRateLimitState>>} [params.externalRepoRateLimitStates]
  * @param {number} [params.nowMs]
  * @param {number} [params.cooldownMinutes]
+ * @param {number} [params.minCooldownMinutes]
  * @returns {{
  *   selected: { repo: string, number: number, updatedAtMs: number, result: ReturnType<typeof evaluatePrRetry> } | null,
+ *   rateLimitCandidate: { repo: string, number: number, updatedAtMs: number, result: ReturnType<typeof evaluatePrRetry>, reason: string } | null,
  *   deferred: Array<{ repo: string, number: number, updatedAtMs: number, result: ReturnType<typeof evaluatePrRetry> }>,
  *   skipped: Array<{ repo: string, number: number, updatedAtMs: number, result: ReturnType<typeof evaluatePrRetry>, reason: string }>,
  * }}
@@ -448,50 +669,38 @@ export function selectNextPrToTrigger({
   evaluatedPrs,
   failedRepos = new Set(),
   externalRepoLatestAiMs = new Map(),
+  externalRepoRateLimitStates = new Map(),
   nowMs = Date.now(),
   cooldownMinutes = DEFAULT_COOLDOWN_MINUTES,
+  minCooldownMinutes = DEFAULT_MIN_COOLDOWN_MINUTES,
 }) {
   const repoLatestAiMs = new Map(externalRepoLatestAiMs);
+  const repoRateLimitStates = new Map(externalRepoRateLimitStates);
+
   for (const item of evaluatedPrs) {
     const aiMs = item.result.diagnostics.latestAiMs ?? 0;
     const prev = repoLatestAiMs.get(item.repo) ?? 0;
     if (aiMs > prev) {
       repoLatestAiMs.set(item.repo, aiMs);
     }
+    if (item.result.diagnostics.rateLimitState) {
+      repoRateLimitStates.set(
+        item.repo,
+        mergeRateLimitStates(
+          repoRateLimitStates.get(item.repo),
+          item.result.diagnostics.rateLimitState,
+        ),
+      );
+    }
   }
 
   const cooldownMs = cooldownMinutes * 60 * 1000;
+  const minCooldownMs = minCooldownMinutes * 60 * 1000;
   const eligible = [];
+  const rateLimitCandidates = [];
   const skipped = [];
 
-  for (const item of evaluatedPrs) {
-    if (failedRepos.has(item.repo)) {
-      skipped.push({
-        ...item,
-        reason: `Skipping: Excluded because another PR evaluation failed in ${item.repo}.`,
-      });
-      continue;
-    }
-
-    if (!item.result.shouldTrigger) {
-      skipped.push({ ...item, reason: item.result.reason });
-      continue;
-    }
-
-    const repoAiMs = repoLatestAiMs.get(item.repo) ?? 0;
-    if (repoAiMs > 0 && nowMs - repoAiMs < cooldownMs) {
-      const repoElapsedMin = Math.floor((nowMs - repoAiMs) / 60000);
-      skipped.push({
-        ...item,
-        reason: `Skipping: Another PR in ${item.repo} had AI activity ${repoElapsedMin}m ago (Repo cooldown: ${cooldownMinutes}m).`,
-      });
-      continue;
-    }
-
-    eligible.push(item);
-  }
-
-  eligible.sort((a, b) => {
+  const compareWaitOrder = (a, b) => {
     const repoAiDiff =
       (repoLatestAiMs.get(a.repo) ?? 0) - (repoLatestAiMs.get(b.repo) ?? 0);
     if (repoAiDiff !== 0) return repoAiDiff;
@@ -505,10 +714,93 @@ export function selectNextPrToTrigger({
     if (updatedDiff !== 0) return updatedDiff;
 
     return `${a.repo}#${a.number}`.localeCompare(`${b.repo}#${b.number}`);
-  });
+  };
+
+  for (const item of evaluatedPrs) {
+    if (failedRepos.has(item.repo)) {
+      skipped.push({
+        ...item,
+        reason: `Skipping: Excluded because another PR evaluation failed in ${item.repo}.`,
+      });
+      continue;
+    }
+
+    const repoAiMs = repoLatestAiMs.get(item.repo) ?? 0;
+    const repoElapsedMin =
+      repoAiMs > 0 ? Math.floor((nowMs - repoAiMs) / 60000) : null;
+    const repoRl = mergeRateLimitStates(repoRateLimitStates.get(item.repo), undefined);
+
+    if (!item.result.shouldTrigger && !item.result.cooldownOnlySkip) {
+      skipped.push({ ...item, reason: item.result.reason });
+      continue;
+    }
+
+    if (repoAiMs > 0 && nowMs - repoAiMs < minCooldownMs) {
+      skipped.push({
+        ...item,
+        reason: `Skipping: Another PR in ${item.repo} had AI activity ${repoElapsedMin}m ago (Repo cooldown: ${cooldownMinutes}m).`,
+      });
+      continue;
+    }
+
+    const repoRateLimited =
+      repoRl.latestReplyStatus === 'rate_limited' &&
+      repoRl.latestReplyMs >= repoAiMs &&
+      nowMs < repoRl.resetAtMs;
+    if (repoRateLimited) {
+      const remainingMin = Math.ceil((repoRl.resetAtMs - nowMs) / 60000);
+      skipped.push({
+        ...item,
+        reason: `Skipping: Rate limit active in ${item.repo} (reset in ~${remainingMin}m).`,
+      });
+      continue;
+    }
+
+    const repoAvailable =
+      repoRl.latestReplyStatus === 'available' &&
+      repoRl.availableAtMs > repoAiMs &&
+      nowMs - repoRl.availableAtMs < minCooldownMs;
+    const repoResetPassed =
+      repoRl.latestReplyStatus === 'rate_limited' &&
+      repoRl.latestReplyMs >= repoAiMs &&
+      nowMs >= repoRl.resetAtMs;
+
+    if (!repoAvailable && !repoResetPassed && repoAiMs > 0 && nowMs - repoAiMs < cooldownMs) {
+      const repoRecentlyChecked =
+        repoRl.lastRateLimitCheckMs > 0 &&
+        nowMs - repoRl.lastRateLimitCheckMs < minCooldownMs;
+      const reason = repoRecentlyChecked
+        ? `Skipping: Waiting for recent rate limit check in ${item.repo} (Cooldown: ${cooldownMinutes}m).`
+        : item.result.shouldTrigger
+          ? `Skipping: Another PR in ${item.repo} had AI activity ${repoElapsedMin}m ago (Repo cooldown: ${cooldownMinutes}m).`
+          : item.result.reason;
+      if (!repoRecentlyChecked) {
+        rateLimitCandidates.push({ ...item, reason });
+      } else {
+        skipped.push({ ...item, reason });
+      }
+      continue;
+    }
+
+    eligible.push(item);
+  }
+
+  eligible.sort(compareWaitOrder);
+
+  const selected = eligible[0] ?? null;
+  let rateLimitCandidate = null;
+
+  if (!selected && rateLimitCandidates.length > 0) {
+    rateLimitCandidates.sort(compareWaitOrder);
+    rateLimitCandidate = rateLimitCandidates[0];
+    skipped.push(...rateLimitCandidates.slice(1));
+  } else {
+    skipped.push(...rateLimitCandidates);
+  }
 
   return {
-    selected: eligible[0] ?? null,
+    selected,
+    rateLimitCandidate,
     deferred: eligible.slice(1),
     skipped,
   };
@@ -525,6 +817,116 @@ function fetchPaginatedArray(endpoint) {
 }
 
 /**
+ * 指定ミリ秒だけ同期的に待機する。
+ * @param {number} ms
+ */
+function sleepSync(ms) {
+  if (ms <= 0) return;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * PR に `@coderabbitai rate limit` を投稿し、CodeRabbit Bot の返信を短期ポーリングで取得する。
+ * @param {string} repo
+ * @param {number} number
+ * @returns {{ status: 'available' | 'rate_limited', waitMinutes: number } | null}
+ */
+function checkRateLimitWithPolling(repo, number) {
+  const sinceMs = Date.now() - 5000;
+  console.log(`  Checking rate limit via ${repo} #${number}...`);
+  let checkUrl = '';
+  try {
+    checkUrl = runGh([
+      'pr',
+      'comment',
+      String(number),
+      '--repo',
+      repo,
+      '--body',
+      RATE_LIMIT_COMMAND_BODY,
+    ]);
+  } catch (error) {
+    console.error(
+      `  Error posting rate limit check on ${repo}#${number}: ${formatErrorFirstLine(error)}`,
+    );
+    return null;
+  }
+
+  if (checkUrl) {
+    console.log(`  Rate limit check URL: ${checkUrl}`);
+  }
+  const commentIdMatch = checkUrl.match(/#issuecomment-(\d+)/);
+  const postedCommentId = commentIdMatch ? Number(commentIdMatch[1]) : null;
+
+  const deadlineMs = Date.now() + RATE_LIMIT_POLL_TIMEOUT_MS;
+  while (Date.now() < deadlineMs) {
+    sleepSync(RATE_LIMIT_POLL_INTERVAL_MS);
+    try {
+      const comments = fetchPaginatedArray(`repos/${repo}/issues/${number}/comments`);
+      for (let i = comments.length - 1; i >= 0; i -= 1) {
+        const c = comments[i];
+        if (!isRateLimitQueryReply(c)) continue;
+        if (postedCommentId !== null) {
+          if (Number(c.id) <= postedCommentId) continue;
+        } else if (parseTimestampMs(c.created_at) < sinceMs) {
+          continue;
+        }
+        const parsed = parseCodeRabbitRateLimitBody(c.body);
+        if (parsed) return parsed;
+      }
+    } catch (error) {
+      console.error(
+        `  Error polling rate limit reply on ${repo}#${number}: ${formatErrorFirstLine(error)}`,
+      );
+      return null;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * GitHub API から PR の最新状態を取得し、リトライ可否を評価する。
+ * @param {string} repo
+ * @param {number} number
+ * @param {{ nowMs?: number, cooldownMinutes: number, minCooldownMinutes: number, commitGraceMinutes: number }} options
+ * @returns {ReturnType<typeof evaluatePrRetry>}
+ */
+function evaluatePrFromGitHub(
+  repo,
+  number,
+  { nowMs, cooldownMinutes, minCooldownMinutes, commitGraceMinutes },
+) {
+  const prData =
+    runGhJson([
+      'pr',
+      'view',
+      String(number),
+      '--repo',
+      repo,
+      '--json',
+      'labels,commits',
+    ]) ?? {};
+
+  const labels = (prData.labels ?? []).map((l) => l.name);
+  const latestCommitDate = prData.commits?.at(-1)?.committedDate ?? null;
+  const comments = fetchPaginatedArray(`repos/${repo}/issues/${number}/comments`);
+  const reviews = fetchPaginatedArray(`repos/${repo}/pulls/${number}/reviews`);
+  const evaluationNowMs = nowMs ?? Date.now();
+
+  return evaluatePrRetry({
+    labels,
+    latestCommitDate,
+    comments,
+    reviews,
+    nowMs: evaluationNowMs,
+    cooldownMinutes,
+    minCooldownMinutes,
+    commitGraceMinutes,
+  });
+}
+
+/**
  * メイン処理
  */
 export function main() {
@@ -538,6 +940,11 @@ export function main() {
     Number.isFinite(parsedCooldown) && parsedCooldown > 0
       ? parsedCooldown
       : DEFAULT_COOLDOWN_MINUTES;
+  const parsedMinCooldown = Number(process.env.MIN_COOLDOWN_MINUTES);
+  const minCooldownMinutes =
+    Number.isFinite(parsedMinCooldown) && parsedMinCooldown > 0
+      ? parsedMinCooldown
+      : DEFAULT_MIN_COOLDOWN_MINUTES;
   const parsedGrace = Number(process.env.COMMIT_GRACE_MINUTES);
   const commitGraceMinutes =
     Number.isFinite(parsedGrace) && parsedGrace >= 0
@@ -586,6 +993,7 @@ export function main() {
   const evaluatedPrs = [];
   const failedRepos = new Set();
   const externalRepoLatestAiMs = new Map();
+  const externalRepoRateLimitStates = new Map();
   /** @type {Parameters<typeof buildSummaryMarkdown>[0]['records']} */
   const failedRecords = [];
 
@@ -595,7 +1003,8 @@ export function main() {
     const candidateOwners = new Set(
       allCandidates.map((p) => p.repo.split('/')[0]).filter(Boolean),
     );
-    const sinceIso = new Date(nowMs - cooldownMinutes * 60 * 1000)
+    const recentWindowMinutes = Math.max(cooldownMinutes, 120);
+    const sinceIso = new Date(nowMs - recentWindowMinutes * 60 * 1000)
       .toISOString()
       .replace(/\.\d{3}Z$/, 'Z');
 
@@ -628,6 +1037,11 @@ export function main() {
           if (latestAiMs > prev) {
             externalRepoLatestAiMs.set(repo, latestAiMs);
           }
+          const rlState = extractRateLimitState(comments);
+          externalRepoRateLimitStates.set(
+            repo,
+            mergeRateLimitStates(externalRepoRateLimitStates.get(repo), rlState),
+          );
         } catch (error) {
           console.error(
             `  Error checking recent non-target PR ${repo}#${number}: ${formatErrorFirstLine(error)}`,
@@ -642,30 +1056,10 @@ export function main() {
     console.log(`--- Checking ${repo} #${number} ---`);
 
     try {
-      const prData =
-        runGhJson([
-          'pr',
-          'view',
-          String(number),
-          '--repo',
-          repo,
-          '--json',
-          'labels,commits',
-        ]) ?? {};
-
-      const labels = (prData.labels ?? []).map((l) => l.name);
-      const latestCommitDate = prData.commits?.at(-1)?.committedDate ?? null;
-
-      const comments = fetchPaginatedArray(`repos/${repo}/issues/${number}/comments`);
-      const reviews = fetchPaginatedArray(`repos/${repo}/pulls/${number}/reviews`);
-
-      const result = evaluatePrRetry({
-        labels,
-        latestCommitDate,
-        comments,
-        reviews,
+      const result = evaluatePrFromGitHub(repo, number, {
         nowMs,
         cooldownMinutes,
+        minCooldownMinutes,
         commitGraceMinutes,
       });
 
@@ -694,12 +1088,14 @@ export function main() {
     }
   }
 
-  const { selected, deferred, skipped } = selectNextPrToTrigger({
+  const { selected, rateLimitCandidate, deferred, skipped } = selectNextPrToTrigger({
     evaluatedPrs,
     failedRepos,
     externalRepoLatestAiMs,
+    externalRepoRateLimitStates,
     nowMs,
     cooldownMinutes,
+    minCooldownMinutes,
   });
 
   /** @type {Parameters<typeof buildSummaryMarkdown>[0]['records']} */
@@ -716,10 +1112,69 @@ export function main() {
     });
   }
 
-  if (selected) {
-    const { repo, number, result } = selected;
-    if (result.reason !== 'Eligible for review retry.') {
-      console.log(`  Note (${repo}#${number}): ${result.reason}`);
+  let triggerTarget = selected;
+  let triggerReasonOverride = null;
+
+  if (!triggerTarget && rateLimitCandidate) {
+    const { repo, number } = rateLimitCandidate;
+    const rlResult = checkRateLimitWithPolling(repo, number);
+    if (rlResult?.status === 'available') {
+      let refreshedResult = null;
+      let refreshSkipReason = null;
+      try {
+        refreshedResult = evaluatePrFromGitHub(repo, number, {
+          cooldownMinutes,
+          minCooldownMinutes,
+          commitGraceMinutes,
+        });
+        if (!refreshedResult.shouldTrigger) {
+          refreshSkipReason = refreshedResult.reason;
+        }
+      } catch (error) {
+        console.error(
+          `  Error refreshing PR state on ${repo}#${number}: ${formatErrorFirstLine(error)}`,
+        );
+        refreshSkipReason = `Skipping: Failed to re-verify PR eligibility after rate limit check (${formatErrorFirstLine(error)}).`;
+      }
+
+      if (refreshSkipReason) {
+        console.log(`  Decision (${repo}#${number}): ${refreshSkipReason}`);
+        records.push({
+          repo,
+          number,
+          action: 'Skipped',
+          ...(refreshedResult?.diagnostics ?? rateLimitCandidate.result.diagnostics),
+          reason: refreshSkipReason,
+        });
+      } else {
+        console.log(`  Rate limit check (${repo}#${number}): Reviews are available now.`);
+        triggerTarget = {
+          ...rateLimitCandidate,
+          result: refreshedResult,
+        };
+        triggerReasonOverride = 'Rate limit check confirmed reviews are available now.';
+      }
+    } else {
+      const skipReason =
+        rlResult?.status === 'rate_limited'
+          ? `Skipping: Rate limit check reported reset in ~${rlResult.waitMinutes}m.`
+          : 'Skipping: Posted @coderabbitai rate limit check (awaiting reply on next run).';
+      console.log(`  Decision (${repo}#${number}): ${skipReason}`);
+      records.push({
+        repo,
+        number,
+        action: 'Skipped',
+        ...rateLimitCandidate.result.diagnostics,
+        reason: skipReason,
+      });
+    }
+  }
+
+  if (triggerTarget) {
+    const { repo, number, result } = triggerTarget;
+    const reason = triggerReasonOverride ?? result.reason;
+    if (reason !== 'Eligible for review retry.') {
+      console.log(`  Note (${repo}#${number}): ${reason}`);
     }
 
     console.log(`  Triggering review for ${repo} #${number}...`);
@@ -744,10 +1199,10 @@ export function main() {
       number,
       action: 'Triggered',
       ...result.diagnostics,
-      reason: result.reason,
+      reason,
       commentUrl,
     });
-  } else {
+  } else if (!rateLimitCandidate) {
     console.log('No PRs were eligible for review retry in this run.');
   }
 
