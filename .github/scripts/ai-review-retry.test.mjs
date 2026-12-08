@@ -930,3 +930,86 @@ test('selectNextPrToTrigger promotes cooldown-only skipped PR when sibling confi
   assert.equal(selection.selected?.number, 1);
   assert.equal(selection.rateLimitCandidate, null);
 });
+
+test('selectNextPrToTrigger overrides stale local rate-limit reason when repoRecentlyChecked waits', () => {
+  const targetPr = {
+    repo: 'asabon/repo-1',
+    number: 1,
+    updatedAtMs: BASE_TIME - 120 * MIN,
+    result: evaluatePrRetry({
+      labels: ['ai: skipped'],
+      latestCommitDate: isoAt(-120),
+      comments: [
+        {
+          user: { login: 'coderabbitai[bot]' },
+          body: 'Review rate limited. More included reviews will be available in 40 minutes.',
+          created_at: isoAt(-30),
+        },
+      ],
+      reviews: [],
+      nowMs: BASE_TIME,
+      cooldownMinutes: 55,
+      minCooldownMinutes: 12,
+    }),
+  };
+  assert.match(targetPr.result.reason, /Rate limit active/);
+
+  const selection = selectNextPrToTrigger({
+    evaluatedPrs: [targetPr],
+    externalRepoRateLimitStates: new Map([
+      [
+        'asabon/repo-1',
+        extractRateLimitState([
+          {
+            user: { login: 'coderabbitai[bot]' },
+            body: 'Your [plan](https://docs.coderabbit.ai/management/plans) includes PR reviews subject to [rate limits](https://docs.coderabbit.ai/management/plans#rate-limits). Reviews are available now.',
+            created_at: isoAt(-20),
+          },
+          {
+            user: { login: 'asabon' },
+            body: '@coderabbitai rate limit',
+            created_at: isoAt(-2),
+          },
+        ]),
+      ],
+    ]),
+    nowMs: BASE_TIME,
+    cooldownMinutes: 55,
+    minCooldownMinutes: 12,
+  });
+
+  assert.equal(selection.selected, null);
+  assert.equal(selection.rateLimitCandidate, null);
+  assert.match(selection.skipped[0].reason, /Waiting for recent rate limit check/);
+});
+
+test('evaluatePrRetry blocks trigger when CodeRabbit review arrived alongside available reply', () => {
+  const result = evaluatePrRetry({
+    labels: ['ai: skipped'],
+    latestCommitDate: isoAt(-120),
+    comments: [
+      {
+        user: { login: 'asabon' },
+        body: '@coderabbitai review',
+        created_at: isoAt(-30),
+      },
+      {
+        user: { login: 'coderabbitai[bot]' },
+        body: 'Your [plan](https://docs.coderabbit.ai/management/plans) includes PR reviews subject to [rate limits](https://docs.coderabbit.ai/management/plans#rate-limits). Reviews are available now.',
+        created_at: isoAt(-1),
+      },
+    ],
+    reviews: [
+      {
+        user: { login: 'coderabbitai[bot]' },
+        submitted_at: isoAt(-1),
+      },
+    ],
+    nowMs: BASE_TIME,
+    cooldownMinutes: 55,
+    minCooldownMinutes: 12,
+  });
+
+  assert.equal(result.shouldTrigger, false);
+  assert.match(result.reason, /CodeRabbit review already exists/);
+});

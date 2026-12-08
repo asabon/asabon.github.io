@@ -769,9 +769,11 @@ export function selectNextPrToTrigger({
       const repoRecentlyChecked =
         repoRl.lastRateLimitCheckMs > 0 &&
         nowMs - repoRl.lastRateLimitCheckMs < minCooldownMs;
-      const reason = item.result.shouldTrigger
-        ? `Skipping: Another PR in ${item.repo} had AI activity ${repoElapsedMin}m ago (Repo cooldown: ${cooldownMinutes}m).`
-        : item.result.reason;
+      const reason = repoRecentlyChecked
+        ? `Skipping: Waiting for recent rate limit check in ${item.repo} (Cooldown: ${cooldownMinutes}m).`
+        : item.result.shouldTrigger
+          ? `Skipping: Another PR in ${item.repo} had AI activity ${repoElapsedMin}m ago (Repo cooldown: ${cooldownMinutes}m).`
+          : item.result.reason;
       if (!repoRecentlyChecked) {
         rateLimitCandidates.push({ ...item, reason });
       } else {
@@ -866,6 +868,46 @@ function checkRateLimitWithPolling(repo, number) {
   }
 
   return null;
+}
+
+/**
+ * GitHub API から PR の最新状態を取得し、リトライ可否を評価する。
+ * @param {string} repo
+ * @param {number} number
+ * @param {{ nowMs: number, cooldownMinutes: number, minCooldownMinutes: number, commitGraceMinutes: number }} options
+ * @returns {ReturnType<typeof evaluatePrRetry>}
+ */
+function evaluatePrFromGitHub(
+  repo,
+  number,
+  { nowMs, cooldownMinutes, minCooldownMinutes, commitGraceMinutes },
+) {
+  const prData =
+    runGhJson([
+      'pr',
+      'view',
+      String(number),
+      '--repo',
+      repo,
+      '--json',
+      'labels,commits',
+    ]) ?? {};
+
+  const labels = (prData.labels ?? []).map((l) => l.name);
+  const latestCommitDate = prData.commits?.at(-1)?.committedDate ?? null;
+  const comments = fetchPaginatedArray(`repos/${repo}/issues/${number}/comments`);
+  const reviews = fetchPaginatedArray(`repos/${repo}/pulls/${number}/reviews`);
+
+  return evaluatePrRetry({
+    labels,
+    latestCommitDate,
+    comments,
+    reviews,
+    nowMs,
+    cooldownMinutes,
+    minCooldownMinutes,
+    commitGraceMinutes,
+  });
 }
 
 /**
@@ -997,28 +1039,7 @@ export function main() {
     console.log(`--- Checking ${repo} #${number} ---`);
 
     try {
-      const prData =
-        runGhJson([
-          'pr',
-          'view',
-          String(number),
-          '--repo',
-          repo,
-          '--json',
-          'labels,commits',
-        ]) ?? {};
-
-      const labels = (prData.labels ?? []).map((l) => l.name);
-      const latestCommitDate = prData.commits?.at(-1)?.committedDate ?? null;
-
-      const comments = fetchPaginatedArray(`repos/${repo}/issues/${number}/comments`);
-      const reviews = fetchPaginatedArray(`repos/${repo}/pulls/${number}/reviews`);
-
-      const result = evaluatePrRetry({
-        labels,
-        latestCommitDate,
-        comments,
-        reviews,
+      const result = evaluatePrFromGitHub(repo, number, {
         nowMs,
         cooldownMinutes,
         minCooldownMinutes,
@@ -1081,45 +1102,40 @@ export function main() {
     const { repo, number } = rateLimitCandidate;
     const rlResult = checkRateLimitWithPolling(repo, number);
     if (rlResult?.status === 'available') {
-      let graceSkipReason = null;
+      let refreshedResult = null;
+      let refreshSkipReason = null;
       try {
-        const latestPrData =
-          runGhJson([
-            'pr',
-            'view',
-            String(number),
-            '--repo',
-            repo,
-            '--json',
-            'commits',
-          ]) ?? {};
-        const refreshedCommitMs = parseTimestampMs(
-          latestPrData.commits?.at(-1)?.committedDate ?? null,
-        );
-        graceSkipReason = getCommitGraceSkipReason(
-          refreshedCommitMs,
-          Date.now(),
+        refreshedResult = evaluatePrFromGitHub(repo, number, {
+          nowMs: Date.now(),
+          cooldownMinutes,
+          minCooldownMinutes,
           commitGraceMinutes,
-        );
+        });
+        if (!refreshedResult.shouldTrigger) {
+          refreshSkipReason = refreshedResult.reason;
+        }
       } catch (error) {
         console.error(
-          `  Error refreshing commits on ${repo}#${number}: ${formatErrorFirstLine(error)}`,
+          `  Error refreshing PR state on ${repo}#${number}: ${formatErrorFirstLine(error)}`,
         );
-        graceSkipReason = `Skipping: Failed to re-verify commit grace period after rate limit check (${formatErrorFirstLine(error)}).`;
+        refreshSkipReason = `Skipping: Failed to re-verify PR eligibility after rate limit check (${formatErrorFirstLine(error)}).`;
       }
 
-      if (graceSkipReason) {
-        console.log(`  Decision (${repo}#${number}): ${graceSkipReason}`);
+      if (refreshSkipReason) {
+        console.log(`  Decision (${repo}#${number}): ${refreshSkipReason}`);
         records.push({
           repo,
           number,
           action: 'Skipped',
-          ...rateLimitCandidate.result.diagnostics,
-          reason: graceSkipReason,
+          ...(refreshedResult?.diagnostics ?? rateLimitCandidate.result.diagnostics),
+          reason: refreshSkipReason,
         });
       } else {
         console.log(`  Rate limit check (${repo}#${number}): Reviews are available now.`);
-        triggerTarget = rateLimitCandidate;
+        triggerTarget = {
+          ...rateLimitCandidate,
+          result: refreshedResult,
+        };
         triggerReasonOverride = 'Rate limit check confirmed reviews are available now.';
       }
     } else {
