@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 const DEFAULT_OWNERS = ['asabon', 'asabon-lab'];
 const DEFAULT_COOLDOWN_MINUTES = 55;
 const DEFAULT_MIN_COOLDOWN_MINUTES = 12;
+const DEFAULT_AVAILABLE_VALIDITY_MINUTES = 20;
 const DEFAULT_COMMIT_GRACE_MINUTES = 10;
 const LABEL_SKIPPED = 'ai: skipped';
 const LABEL_CHANGES_REQUESTED = 'ai: changes-requested';
@@ -12,7 +13,7 @@ const LABEL_NOT_REVIEWED = 'ai: not-reviewed';
 const TARGET_LABELS = [LABEL_SKIPPED, LABEL_CHANGES_REQUESTED, LABEL_NOT_REVIEWED];
 const TRIGGER_COMMENT_BODY = '@coderabbitai review';
 const RATE_LIMIT_COMMAND_BODY = '@coderabbitai rate limit';
-const RATE_LIMIT_POLL_TIMEOUT_MS = 45 * 1000;
+const RATE_LIMIT_POLL_TIMEOUT_MS = 90 * 1000;
 const RATE_LIMIT_POLL_INTERVAL_MS = 5 * 1000;
 const RATE_LIMIT_SAFETY_MARGIN_MS = 60 * 1000;
 const GH_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
@@ -213,6 +214,50 @@ export function extractRateLimitState(comments) {
 }
 
 /**
+ * CodeRabbit からの「利用可能」返信が直近の AI アクティビティより新しく、有効期限内か判定する。
+ * @param {ReturnType<typeof extractRateLimitState>} rateLimitState
+ * @param {number} latestAiMs
+ * @param {number} nowMs
+ * @param {number} availableValidityMs
+ * @returns {boolean}
+ */
+function isRateLimitAvailableFresh(
+  rateLimitState,
+  latestAiMs,
+  nowMs,
+  availableValidityMs,
+) {
+  return (
+    rateLimitState.latestReplyStatus === 'available' &&
+    rateLimitState.availableAtMs > latestAiMs &&
+    nowMs - rateLimitState.availableAtMs < availableValidityMs
+  );
+}
+
+/**
+ * 直近の `@coderabbitai rate limit` 照会が未返信（待機中）または最小クールダウン内か判定する。
+ * @param {ReturnType<typeof extractRateLimitState>} rateLimitState
+ * @param {number} nowMs
+ * @param {number} minCooldownMs
+ * @param {number} cooldownMs
+ * @returns {boolean}
+ */
+function hasRecentOrPendingRateLimitCheck(
+  rateLimitState,
+  nowMs,
+  minCooldownMs,
+  cooldownMs,
+) {
+  const { lastRateLimitCheckMs, latestReplyMs } = rateLimitState;
+  if (lastRateLimitCheckMs <= 0) return false;
+  const elapsedMs = nowMs - lastRateLimitCheckMs;
+  if (lastRateLimitCheckMs > latestReplyMs) {
+    return elapsedMs < cooldownMs;
+  }
+  return elapsedMs < minCooldownMs;
+}
+
+/**
  * コミット直後の待機ガード（自動レビュー進行中との重複キック防止）を判定する。
  * @param {number} latestCommitMs
  * @param {number} nowMs
@@ -364,6 +409,7 @@ export function evaluatePrRetry({
   // 動的クールダウン判定
   const cooldownMs = cooldownMinutes * 60 * 1000;
   const minCooldownMs = minCooldownMinutes * 60 * 1000;
+  const availableValidityMs = DEFAULT_AVAILABLE_VALIDITY_MINUTES * 60 * 1000;
 
   // 1) 最低安全クールダウン未満は常に待機（レビュー生成中の重複や連続照会を防止）
   if (latestAiMs > 0 && nowMs - latestAiMs < minCooldownMs) {
@@ -392,15 +438,21 @@ export function evaluatePrRetry({
       };
     }
   } else if (
-    rateLimitState.latestReplyStatus === 'available' &&
-    rateLimitState.availableAtMs > latestAiMs &&
-    nowMs - rateLimitState.availableAtMs < minCooldownMs
+    isRateLimitAvailableFresh(
+      rateLimitState,
+      latestAiMs,
+      nowMs,
+      availableValidityMs,
+    )
   ) {
     // 直近で「利用可能」と確認済みなら 55分を待たずに即トリガー可能
   } else if (latestAiMs > 0 && nowMs - latestAiMs < cooldownMs) {
-    const recentlyChecked =
-      rateLimitState.lastRateLimitCheckMs > 0 &&
-      nowMs - rateLimitState.lastRateLimitCheckMs < minCooldownMs;
+    const recentlyChecked = hasRecentOrPendingRateLimitCheck(
+      rateLimitState,
+      nowMs,
+      minCooldownMs,
+      cooldownMs,
+    );
     return {
       shouldTrigger: false,
       needsRateLimitCheck: !recentlyChecked,
@@ -696,6 +748,7 @@ export function selectNextPrToTrigger({
 
   const cooldownMs = cooldownMinutes * 60 * 1000;
   const minCooldownMs = minCooldownMinutes * 60 * 1000;
+  const availableValidityMs = DEFAULT_AVAILABLE_VALIDITY_MINUTES * 60 * 1000;
   const eligible = [];
   const rateLimitCandidates = [];
   const skipped = [];
@@ -756,19 +809,24 @@ export function selectNextPrToTrigger({
       continue;
     }
 
-    const repoAvailable =
-      repoRl.latestReplyStatus === 'available' &&
-      repoRl.availableAtMs > repoAiMs &&
-      nowMs - repoRl.availableAtMs < minCooldownMs;
+    const repoAvailable = isRateLimitAvailableFresh(
+      repoRl,
+      repoAiMs,
+      nowMs,
+      availableValidityMs,
+    );
     const repoResetPassed =
       repoRl.latestReplyStatus === 'rate_limited' &&
       repoRl.latestReplyMs >= repoAiMs &&
       nowMs >= repoRl.resetAtMs;
 
     if (!repoAvailable && !repoResetPassed && repoAiMs > 0 && nowMs - repoAiMs < cooldownMs) {
-      const repoRecentlyChecked =
-        repoRl.lastRateLimitCheckMs > 0 &&
-        nowMs - repoRl.lastRateLimitCheckMs < minCooldownMs;
+      const repoRecentlyChecked = hasRecentOrPendingRateLimitCheck(
+        repoRl,
+        nowMs,
+        minCooldownMs,
+        cooldownMs,
+      );
       const reason = repoRecentlyChecked
         ? `Skipping: Waiting for recent rate limit check in ${item.repo} (Cooldown: ${cooldownMinutes}m).`
         : item.result.shouldTrigger

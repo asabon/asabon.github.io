@@ -1013,3 +1013,104 @@ test('evaluatePrRetry blocks trigger when CodeRabbit review arrived alongside av
   assert.equal(result.shouldTrigger, false);
   assert.match(result.reason, /CodeRabbit review already exists/);
 });
+
+test('evaluatePrRetry and selectNextPrToTrigger suppress redundant check while rate limit reply is pending', () => {
+  const comments = [
+    {
+      user: { login: 'asabon' },
+      body: '@coderabbitai review',
+      created_at: isoAt(-30),
+    },
+    {
+      user: { login: 'asabon' },
+      body: '@coderabbitai rate limit',
+      created_at: isoAt(-15),
+    },
+  ];
+
+  const prEval = evaluatePrRetry({
+    labels: ['ai: skipped'],
+    latestCommitDate: isoAt(-120),
+    comments,
+    reviews: [],
+    nowMs: BASE_TIME,
+    cooldownMinutes: 55,
+    minCooldownMinutes: 12,
+  });
+  assert.equal(prEval.shouldTrigger, false);
+  assert.equal(prEval.needsRateLimitCheck, false);
+
+  const selection = selectNextPrToTrigger({
+    evaluatedPrs: [
+      {
+        repo: 'asabon/repo-1',
+        number: 1,
+        updatedAtMs: BASE_TIME - 120 * MIN,
+        result: prEval,
+      },
+    ],
+    nowMs: BASE_TIME,
+    cooldownMinutes: 55,
+    minCooldownMinutes: 12,
+  });
+  assert.equal(selection.selected, null);
+  assert.equal(selection.rateLimitCandidate, null);
+  assert.match(selection.skipped[0].reason, /Waiting for recent rate limit check/);
+});
+
+test('evaluatePrRetry and selectNextPrToTrigger honor available reply across 15m run interval', () => {
+  const comments = [
+    {
+      user: { login: 'asabon' },
+      body: '@coderabbitai review',
+      created_at: isoAt(-35),
+    },
+    {
+      user: { login: 'asabon' },
+      body: '@coderabbitai rate limit',
+      created_at: isoAt(-15),
+    },
+    {
+      user: { login: 'coderabbitai[bot]' },
+      body: 'Your [plan](https://docs.coderabbit.ai/management/plans) includes PR reviews subject to [rate limits](https://docs.coderabbit.ai/management/plans#rate-limits). Reviews are available now.',
+      created_at: isoAt(-14),
+    },
+  ];
+
+  const prEval = evaluatePrRetry({
+    labels: ['ai: skipped'],
+    latestCommitDate: isoAt(-120),
+    comments,
+    reviews: [],
+    nowMs: BASE_TIME,
+    cooldownMinutes: 55,
+    minCooldownMinutes: 12,
+  });
+  assert.equal(prEval.shouldTrigger, true);
+
+  const siblingPr = {
+    repo: 'asabon/repo-1',
+    number: 2,
+    updatedAtMs: BASE_TIME - 120 * MIN,
+    result: evaluatePrRetry({
+      labels: ['ai: not-reviewed'],
+      latestCommitDate: isoAt(-120),
+      comments: [],
+      reviews: [],
+      nowMs: BASE_TIME,
+    }),
+  };
+
+  const selection = selectNextPrToTrigger({
+    evaluatedPrs: [siblingPr],
+    externalRepoLatestAiMs: new Map([['asabon/repo-1', BASE_TIME - 35 * MIN]]),
+    externalRepoRateLimitStates: new Map([
+      ['asabon/repo-1', extractRateLimitState(comments)],
+    ]),
+    nowMs: BASE_TIME,
+    cooldownMinutes: 55,
+    minCooldownMinutes: 12,
+  });
+  assert.equal(selection.selected?.number, 2);
+  assert.equal(selection.rateLimitCandidate, null);
+});
