@@ -23,7 +23,7 @@ jobs:
           node-version: '22'
 
       - name: Run unit tests
-        run: node --test .github/scripts/ai-review-retry.test.mjs
+        run: node --test .github/scripts/ai-review-retry/*.test.mjs
 
       - name: Process Skipped / Updated PRs across asabon and asabon-lab
         env:
