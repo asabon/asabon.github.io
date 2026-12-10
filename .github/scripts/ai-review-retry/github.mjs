@@ -122,14 +122,14 @@ export function searchTargetPrs(owner) {
 }
 
 /**
- * 指定オーナー配下で直近更新されたオープン PR を検索する（リポジトリ単位クールダウン用）。
+ * 指定オーナー配下で直近更新された PR（クローズ・マージ済み含む）を検索する（リポジトリ単位クールダウン用）。
  * @param {string} owner
  * @param {string} sinceIso
  * @returns {Array<{ repo: string, number: number, updatedAtMs: number }>}
  */
 export function searchRecentPrs(owner, sinceIso) {
   return searchPrsByQuery(
-    `is:open is:pr is:public user:${owner} updated:>=${sinceIso}`,
+    `is:pr is:public user:${owner} updated:>=${sinceIso}`,
   );
 }
 
