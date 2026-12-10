@@ -4,7 +4,7 @@ on:
   pull_request:
     paths:
       - '.github/scripts/ai-review-retry.mjs'
-      - '.github/scripts/ai-review-retry.test.mjs'
+      - '.github/scripts/ai-review-retry/**'
       - '.github/workflows/ai-review-retry.yml'
       - '.github/workflows/ai-review-retry-ci.yml'
   push:
@@ -12,7 +12,7 @@ on:
       - main
     paths:
       - '.github/scripts/ai-review-retry.mjs'
-      - '.github/scripts/ai-review-retry.test.mjs'
+      - '.github/scripts/ai-review-retry/**'
       - '.github/workflows/ai-review-retry.yml'
       - '.github/workflows/ai-review-retry-ci.yml'
 
@@ -38,7 +38,7 @@ jobs:
       - name: Syntax check
         run: |
           node --check .github/scripts/ai-review-retry.mjs
-          node --check .github/scripts/ai-review-retry.test.mjs
+          for f in .github/scripts/ai-review-retry/*.mjs; do node --check "$f"; done
 
       - name: Run unit tests
-        run: node --test .github/scripts/ai-review-retry.test.mjs
+        run: node --test .github/scripts/ai-review-retry/*.test.mjs

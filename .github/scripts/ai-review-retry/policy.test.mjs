@@ -1,15 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {
-  buildSummaryMarkdown,
-  evaluatePrRetry,
-  extractLatestAiActivity,
-  extractRateLimitState,
-  parseCodeRabbitRateLimitBody,
-  parseSearchIssuesPages,
-  parseTimestampMs,
-  selectNextPrToTrigger,
-} from './ai-review-retry.mjs';
+import { extractRateLimitState } from './coderabbit.mjs';
+import { evaluatePrRetry, selectNextPrToTrigger } from './policy.mjs';
 
 const MIN = 60 * 1000;
 const BASE_TIME = Date.parse('2026-11-18T06:00:00Z');
@@ -17,14 +9,6 @@ const BASE_TIME = Date.parse('2026-11-18T06:00:00Z');
 function isoAt(offsetMin) {
   return new Date(BASE_TIME + offsetMin * MIN).toISOString();
 }
-
-test('parseTimestampMs handles valid, null, and invalid inputs', () => {
-  assert.equal(parseTimestampMs('2026-11-18T06:00:00Z'), BASE_TIME);
-  assert.equal(parseTimestampMs(null), 0);
-  assert.equal(parseTimestampMs(undefined), 0);
-  assert.equal(parseTimestampMs('invalid-date'), 0);
-});
-
 test('triggers when ai: skipped has no prior AI activity', () => {
   const result = evaluatePrRetry({
     labels: ['ai: skipped'],
@@ -322,56 +306,6 @@ test('triggers when CodeRabbit replies "Review rate limited." with incremental r
   assert.equal(result.diagnostics.latestAiSource, 'cr_comment');
 });
 
-test('buildSummaryMarkdown formats empty and populated records cleanly', () => {
-  const emptyMd = buildSummaryMarkdown({
-    runAtIso: '2026-11-20T06:00:00.000Z',
-    cooldownMinutes: 55,
-    records: [],
-  });
-  assert.match(emptyMd, /Candidate PRs found\*\*: `0`/);
-  assert.match(emptyMd, /No target PRs were found/);
-
-  const populatedMd = buildSummaryMarkdown({
-    runAtIso: '2026-11-20T06:00:00.000Z',
-    cooldownMinutes: 55,
-    records: [
-      {
-        repo: 'asabon/vajra',
-        number: 6,
-        action: 'Skipped',
-        labels: ['ai: changes-requested'],
-        latestCommitIso: '2026-11-19T00:00:00.000Z',
-        latestAiIso: '2026-11-19T01:00:00.000Z',
-        latestAiSource: 'cr_review',
-        cooldownElapsedMin: 1800,
-        reason: 'Skipping: No new commits pushed.',
-      },
-      {
-        repo: 'asabon/agq-hud',
-        number: 10,
-        action: 'Triggered',
-        labels: ['ai: skipped'],
-        latestCommitIso: '2026-11-20T04:00:00.000Z',
-        latestAiIso: 'none',
-        latestAiSource: 'none',
-        cooldownElapsedMin: null,
-        reason: 'Eligible for review retry.',
-        commentUrl: 'https://github.com/asabon/agq-hud/pull/10#issuecomment-1',
-      },
-      {
-        repo: 'asabon/other',
-        number: 2,
-        action: 'Deferred',
-        reason: 'Deferred to preserve 1-review-per-hour rate limit.',
-      },
-    ],
-  });
-
-  assert.match(populatedMd, /\[asabon\/vajra#6\]/);
-  assert.match(populatedMd, /\[Triggered\]\(https:\/\/github\.com\/asabon\/agq-hud\/pull\/10#issuecomment-1\)/);
-  assert.match(populatedMd, /\| Deferred \|/);
-});
-
 test('selectNextPrToTrigger enforces repo-level cooldown and picks another repo', () => {
   const repo1Pr1 = {
     repo: 'asabon/repo-1',
@@ -602,73 +536,6 @@ test('selectNextPrToTrigger respects externalRepoLatestAiMs from non-target sibl
     skipped[0].reason,
     /Another PR in asabon\/repo-1 had AI activity 15m ago/,
   );
-});
-
-test('parseSearchIssuesPages throws when incomplete_results is true', () => {
-  assert.throws(
-    () =>
-      parseSearchIssuesPages([
-        { incomplete_results: false, items: [] },
-        { incomplete_results: true, items: [] },
-      ]),
-    /incomplete_results: true/,
-  );
-});
-
-test('parseCodeRabbitRateLimitBody parses available and rate-limited replies', () => {
-  assert.deepEqual(
-    parseCodeRabbitRateLimitBody(
-      'Your [plan](https://docs.coderabbit.ai/management/plans) includes PR reviews subject to [rate limits](https://docs.coderabbit.ai/management/plans#rate-limits). Reviews are available now.',
-    ),
-    { status: 'available', waitMinutes: 0 },
-  );
-  assert.deepEqual(
-    parseCodeRabbitRateLimitBody(
-      'Your [plan](https://docs.coderabbit.ai/management/plans) includes PR reviews subject to [rate limits](https://docs.coderabbit.ai/management/plans#rate-limits). More reviews will be available in 42 minutes.',
-    ),
-    { status: 'rate_limited', waitMinutes: 42 },
-  );
-  assert.deepEqual(
-    parseCodeRabbitRateLimitBody(
-      'Review rate limited. More included reviews will be available in 47 minutes.',
-    ),
-    { status: 'rate_limited', waitMinutes: 47 },
-  );
-  assert.deepEqual(
-    parseCodeRabbitRateLimitBody('More reviews will be available in 1 hour and 5 minutes.'),
-    { status: 'rate_limited', waitMinutes: 65 },
-  );
-  assert.deepEqual(
-    parseCodeRabbitRateLimitBody('More reviews will be available in 30 seconds.'),
-    { status: 'rate_limited', waitMinutes: 1 },
-  );
-  assert.equal(parseCodeRabbitRateLimitBody('Review finished.'), null);
-});
-
-test('extractLatestAiActivity ignores @coderabbitai rate limit queries and replies', () => {
-  const result = extractLatestAiActivity({
-    comments: [
-      {
-        user: { login: 'asabon' },
-        body: '@coderabbitai review',
-        created_at: isoAt(-40),
-      },
-      {
-        user: { login: 'asabon' },
-        body: '@coderabbitai rate limit',
-        created_at: isoAt(-10),
-      },
-      {
-        user: { login: 'coderabbitai[bot]' },
-        body: 'Your [plan](https://docs.coderabbit.ai/management/plans) includes PR reviews subject to [rate limits](https://docs.coderabbit.ai/management/plans#rate-limits). Reviews are available now.',
-        created_at: isoAt(-9),
-      },
-    ],
-    reviews: [],
-  });
-
-  assert.equal(result.latestAiSource, 'trigger');
-  assert.equal(result.latestAiMs, BASE_TIME - 40 * MIN);
 });
 
 test('evaluatePrRetry requests rate limit check between minCooldown and cooldown', () => {
