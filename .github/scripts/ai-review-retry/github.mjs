@@ -110,15 +110,22 @@ function searchPrsByQuery(q) {
 }
 
 /**
- * 指定オーナー配下の対象ラベル付きオープン PR を検索する。
+ * 指定オーナー配下の対象ラベル付きオープン PR を検索するためのクエリを生成する（Dependabot の PR は除外）。
+ * @param {string} owner
+ * @returns {string}
+ */
+export function buildTargetPrsSearchQuery(owner) {
+  const labelTerms = TARGET_LABELS.map((label) => `"${label}"`).join(',');
+  return `is:open is:pr is:public user:${owner} label:${labelTerms} -author:app/dependabot`;
+}
+
+/**
+ * 指定オーナー配下の対象ラベル付きオープン PR を検索する（Dependabot の PR は除外）。
  * @param {string} owner
  * @returns {Array<{ repo: string, number: number, updatedAtMs: number }>}
  */
 export function searchTargetPrs(owner) {
-  const labelTerms = TARGET_LABELS.map((label) => `"${label}"`).join(',');
-  return searchPrsByQuery(
-    `is:open is:pr is:public user:${owner} label:${labelTerms}`,
-  );
+  return searchPrsByQuery(buildTargetPrsSearchQuery(owner));
 }
 
 /**
